@@ -1,19 +1,30 @@
 #!/usr/bin/env python3
-"""A legfrissebb last30days nyers kutatási fájlból market_gaps.csv-t készít."""
+"""last30days kutatási fájlok betöltése a gaps.db adatbázisba, duplikált posztok nélkül.
+
+Paraméter nélkül a legfrissebb fájlt tölti be, és abból a market_gaps.csv-t is frissíti.
+Régebbi fájlok pótlása (csak adatbázisba): python3 parse_gaps.py fájl.md [fájl2.md ...]
+"""
 
 import csv
 import re
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlparse
+
+from gaps_db import DB_FILE, backup, connect, store_failure, store_run, utc_iso
 
 INPUT_DIR = Path.home() / "Documents" / "Last30Days"
 OUTPUT_FILE = Path(__file__).resolve().parent / "market_gaps.csv"
 FIELDS = ["problema", "leiras", "tipus", "platform", "forras", "datum", "link"]
 
+TOPIC = re.compile(r"^# last30days[^:]*: (.+)$", re.MULTILINE)
 SECTION = re.compile(r"^## (.+)$")
 PLATFORM = re.compile(r"^### (.+?) \((\d+) items?\)$")
-ITEM = re.compile(r"^\*\*\S+\*\* \(score:.*?(\d{4}-\d{2}-\d{2})?\)(?: \[.*\])?$")
+ITEM = re.compile(r"^\*\*\S+\*\* \(score:.*?(\d{4}-\d{2}-\d{2})?\)(?: \[(.*)\])?$")
+SCORE = re.compile(r"([\d,]+) (?:score|points?)\b")
+COMMENTS = re.compile(r"([\d,]+) (?:num_)?comments?\b")
 LINK = re.compile(r"^\s+\[(https?://[^\]]+)\]\(")
 SOURCE = re.compile(r"^\s+\*([^*]+)\*$")
 NOTE = re.compile(r"^- (?:\*\*)?(.+?)(?:\*\*)? \((https?://[^)\s]+)\) [—–-] (.+)$")
@@ -40,7 +51,13 @@ def platform_from_url(url):
     return "Reddit" if host.endswith("reddit.com") else host
 
 
-def parse_item(block, platform, date):
+def engagement(pattern, text):
+    """Szám a „11 score, 20 num_comments” jellegű részből; ha nincs benne, None."""
+    match = pattern.search(text or "")
+    return int(match.group(1).replace(",", "")) if match else None
+
+
+def parse_item(block, platform, date, stats):
     """Egy találat: cím, link, közösség, majd a leírás a hozzászólásokig."""
     title, link, source, description = "", "", "", []
     for line in block:
@@ -70,6 +87,8 @@ def parse_item(block, platform, date):
         "forras": source,
         "datum": date or "",
         "link": link,
+        "score": engagement(SCORE, stats),
+        "comments": engagement(COMMENTS, stats),
     }
 
 
@@ -93,7 +112,7 @@ def parse(text):
                     if following.startswith(("## ", "### ")) or ITEM.match(following):
                         break
                     block.append(following)
-                row = parse_item(block, platform, match.group(1))
+                row = parse_item(block, platform, match.group(1), match.group(2))
                 if row:
                     found += 1
                     rows.setdefault(link_key(row["link"]), row)
@@ -115,7 +134,7 @@ def parse(text):
 
 
 def clean(value):
-    """Egysoros szöveg; a képletnek látszó cellát az Excel ne futtassa le."""
+    """CSV-cella: egysoros szöveg; a képletnek látszó cellát az Excel ne futtassa le."""
     value = " ".join(value.split())
     return "'" + value if value.startswith(("=", "+", "-", "@")) else value
 
@@ -128,27 +147,44 @@ def save(rows, path):
         writer.writerows({field: clean(row[field]) for field in FIELDS} for row in rows)
 
 
-def main():
+def load(conn, source):
+    """Egy kutatási fájl betöltése; a hibás futás is bekerül a runs táblába."""
+    started_at = utc_iso(source.stat().st_mtime)
+    topic = source.stem
     try:
-        source = find_latest(INPUT_DIR)
-        rows, warnings = parse(source.read_text(encoding="utf-8"))
+        text = source.read_text(encoding="utf-8")
+        if match := TOPIC.search(text):
+            topic = match.group(1).strip()
+        rows, warnings = parse(text)
         for warning in warnings:
-            print(f"Figyelem: {warning}", file=sys.stderr)
+            print(f"Figyelem: {source.name}: {warning}", file=sys.stderr)
         if not rows:
-            print(f"Hiba: nincs feldolgozható találat: {source}", file=sys.stderr)
-            return 1
-        save(rows, OUTPUT_FILE)
-    except UnicodeDecodeError as error:
-        print(f"Hiba: a bemeneti fájl nem UTF-8 kódolású: {error}", file=sys.stderr)
-        return 1
-    except OSError as error:
+            raise ValueError("nincs feldolgozható találat")
+    except (OSError, ValueError) as error:  # a UnicodeDecodeError is ValueError
+        store_failure(conn, topic, source.name, started_at, str(error))
+        raise ValueError(f"{source.name}: {error}") from error
+
+    new = store_run(conn, topic, source.name, started_at, {link_key(row["link"]): row for row in rows})
+    print(f"{source.name}: {len(rows)} találat, ebből {new} új poszt.")
+    return rows
+
+
+def main(args):
+    try:
+        sources = [Path(arg) for arg in args] or [find_latest(INPUT_DIR)]
+        backup()
+        with closing(connect()) as conn:
+            for source in sources:
+                rows = load(conn, source)
+        print(f"Adatbázis: {DB_FILE}")
+        if not args:
+            save(rows, OUTPUT_FILE)
+            print(f"A legfrissebb futás CSV-ben: {OUTPUT_FILE}")
+    except (OSError, ValueError, sqlite3.Error) as error:
         print(f"Hiba: {error}", file=sys.stderr)
         return 1
-
-    print(f"Forrás: {source.name}")
-    print(f"{len(rows)} sor mentve ide: {OUTPUT_FILE}")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

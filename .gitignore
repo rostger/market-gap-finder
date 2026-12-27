@@ -12,3 +12,8 @@ __pycache__/
 *.pyc
 .venv/
 .DS_Store
+
+# Adatbázis és mentései
+gaps.db
+gaps.db-*
+backups/

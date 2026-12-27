@@ -5,14 +5,14 @@ Finds real user pain points and potential business opportunities in recent onlin
 ## How it works
 
 1. **Research:** the `last30days` skill, run from Claude Code, collects recent discussions from sources such as Reddit, Hacker News and GitHub, and saves them as Markdown in `~/Documents/Last30Days/`.
-2. **Extract:** `parse_gaps.py` reads the most recently modified research file and writes the findings to `market_gaps.csv`.
+2. **Extract:** `parse_gaps.py` reads the most recently modified research file and stores the findings in a local SQLite database, `gaps.db`, without duplicate posts. It also writes that latest run to `market_gaps.csv`.
 3. **Validate:** promising gaps become short, testable experiments, such as `szamlaszinkron-teszt.md`.
 
 ## Tech stack
 
 - **Python 3.12+**: required by the skill; `parse_gaps.py` uses only the standard library
 - **[Claude Code](https://claude.com/claude-code)** with the `last30days` skill
-- **Markdown and CSV** for all inputs and outputs
+- **Markdown** input, **SQLite** history and **CSV** output
 
 ## Quick start
 
@@ -33,13 +33,29 @@ Then extract the findings:
 python3 parse_gaps.py
 ```
 
-Each run overwrites `market_gaps.csv`. Some sources need an API key; the skill stores keys outside this repository, in `~/.config/last30days/.env`.
+Each run adds to `gaps.db` and overwrites `market_gaps.csv`. Loading the same file again updates its run instead of duplicating it. To add older research files to the database only:
+
+```bash
+python3 parse_gaps.py path/to/older-file.md
+```
+
+To import the existing CSV files, including the manual analyses (safe to repeat):
+
+```bash
+python3 import_csv.py
+```
+
+The first change each day saves a copy of the database in `backups/`. Neither the database nor the backups are tracked in git.
+
+Some sources need an API key; the skill stores keys outside this repository, in `~/.config/last30days/.env`.
 
 ## Files
 
 | File | Description |
 |---|---|
-| `parse_gaps.py` | Parses the latest research file, removes duplicate links, and reports missing, empty or unreadable input with clear error messages. |
+| `parse_gaps.py` | Parses research files, saves them to `gaps.db`, and reports missing, empty or unreadable input with clear error messages. |
+| `gaps_db.py` | Database schema, daily backup and deduplicated saving. |
+| `import_csv.py` | Repeatable import of `market_gaps.csv` and `uzleti_elemzes.csv`. |
 | `market_gaps.csv` | Sample output with 26 Reddit findings on small business admin and AI automation. |
 | `szamlaszinkron-teszt.md` | One-page, two-week market test (in Hungarian) for an invoice-to-project-sheet sync aimed at small Hungarian companies. |
 | `CLAUDE.md` | Project instructions for Claude Code (in Hungarian). |
@@ -65,4 +81,4 @@ Research is powered by **[mvanhorn/last30days-skill](https://github.com/mvanhorn
 
 ## License
 
-The project's own code (`parse_gaps.py`) is released under the [MIT License](LICENSE). The bundled skill is covered by [its own MIT License](.claude/skills/last30days/LICENSE). The market test document and research data are not covered by either license.
+The project's own code is released under the [MIT License](LICENSE). The bundled skill is covered by [its own MIT License](.claude/skills/last30days/LICENSE). The market test document and research data are not covered by either license.
