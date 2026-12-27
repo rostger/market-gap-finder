@@ -145,6 +145,11 @@ def parse(text):
     return list(rows.values()), warnings
 
 
+def strip_usernames(text):
+    """Felhasználónevet nem tárolunk."""
+    return re.sub(r"\bu/[\w-]+", "u/…", text or "")
+
+
 def read_full_texts(path):
     """Posztszövegek a skill JSON-riportjából, link_key szerint."""
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -154,8 +159,7 @@ def read_full_texts(path):
         for report in reports:
             for items in report["items_by_source"].values():
                 for item in items:
-                    # Felhasználónevet nem tárolunk.
-                    text = re.sub(r"\bu/[\w-]+", "u/…", item.get("body") or "").strip()
+                    text = strip_usernames(item.get("body")).strip()
                     key = link_key(item["url"])
                     only_title = text == (item.get("title") or "").strip()
                     if not only_title and len(text) > len(texts.get(key, "")):
@@ -206,7 +210,7 @@ def load(conn, source):
         store_failure(conn, topic, source.name, started_at, str(error))
         raise ValueError(f"{source.name}: {error}") from error
 
-    new = store_run(conn, topic, source.name, started_at, {link_key(row["link"]): row for row in rows})
+    _, new = store_run(conn, topic, source.name, started_at, {link_key(row["link"]): row for row in rows})
     print(f"{source.name}: {len(rows)} találat, ebből {new} új poszt.")
     return rows
 

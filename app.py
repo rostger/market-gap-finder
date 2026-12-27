@@ -11,6 +11,7 @@ from datetime import datetime
 import pandas as pd
 import streamlit as st
 
+from fetch_gaps import MODES, prefilter, research
 from gaps_db import DB_FILE, GAPS_QUERY, STATUSES, backup, connect, store_status
 from parse_gaps import clean
 
@@ -18,6 +19,11 @@ BUSINESS_COLUMNS = ["celcsoport", "kezdotoke", "otlet", "tanulsag", "alap"]
 SUMMARY_TYPE = "összefoglalt probléma"
 RAW_TYPE = "nyers találat"
 SORT_NEWEST, SORT_PAIN, SORT_STATUS = "Legfrissebb", "Legmagasabb fájdalom", "Státusz"
+SORT_PROMISING = "Legígéretesebb"
+PERIODS = {"30 nap": 30, "90 nap": 90, "1 év": 365}
+HIDDEN_COLUMNS = ["id", "first_seen", "full_text"]
+RAW_CARDS = 10
+CHART_COLOR = "#257de0"
 
 
 RUNS_QUERY = """
@@ -31,7 +37,7 @@ def load_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Találatok, futások és előfordulások; hiba esetén üzenetet mutat és leáll."""
     # Ellenőrzés nélkül a connect() üres adatbázist hozna létre.
     if not DB_FILE.exists():
-        st.error("Nincs `gaps.db`. Futtasd előbb: `python3 parse_gaps.py`")
+        st.error("Nincs `gaps.db`. Indíts egy új kutatást, vagy futtasd: `python3 parse_gaps.py`")
         st.stop()
     try:
         with closing(connect()) as conn:
@@ -41,9 +47,19 @@ def load_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     except (sqlite3.Error, pd.errors.DatabaseError) as error:
         st.error(f"A `gaps.db` nem olvasható: {error}")
         st.stop()
-    gaps["fajdalom"] = pd.to_numeric(gaps["fajdalom"]).astype("Int64")
-    text_columns = gaps.columns.difference(["id", "fajdalom"])
+    numbers = ["fajdalom", "upvote", "hozzaszolas"]
+    gaps[numbers] = gaps[numbers].apply(pd.to_numeric).astype("Int64")
+    text_columns = gaps.columns.difference(["id", *numbers])
     gaps[text_columns] = gaps[text_columns].astype(object).fillna("").astype(str)
+    # Menet közben számoljuk, így a régi találatokra is érvényes, és nem keveredik az AI-pontszámmal.
+    scores = [
+        prefilter(f"{row.problema} {row.full_text or row.leiras}",
+                  None if pd.isna(row.upvote) else row.upvote,
+                  None if pd.isna(row.hozzaszolas) else row.hozzaszolas)
+        for row in gaps.itertuples()
+    ]
+    gaps["igeretesseg"] = pd.Series([points for points, _ in scores], index=gaps.index, dtype="int64")
+    gaps["jelek"] = pd.Series([", ".join(signals) for _, signals in scores], index=gaps.index, dtype=object)
     return gaps, runs, sightings
 
 
@@ -59,6 +75,36 @@ def refresh_data() -> None:
     except (OSError, subprocess.TimeoutExpired) as error:
         success, output = False, str(error)
     st.session_state["refresh_result"] = (success, output)
+
+
+def show_research() -> None:
+    """Új kutatás űrlapja. A szűrők még nem jöttek létre, ezért itt átállíthatók."""
+    st.header("Új kutatás indítása")
+    with st.form("research"):
+        mode = st.selectbox("Mód", list(MODES), format_func=MODES.get)
+        query = st.text_input("Téma / Iparág", placeholder="pl. invoice automation", max_chars=100,
+                              help="A források főleg angol nyelvűek, ezért angol kifejezéssel van több találat.")
+        period = st.selectbox("Időtáv", list(PERIODS), index=1)
+        submitted = st.form_submit_button("Keresés indítása", type="primary", width="stretch")
+    if not submitted:
+        return
+    try:
+        with st.spinner("Keresés a Hacker Newsban és a Redditen…"):
+            result = research(query, mode, days=PERIODS[period])
+    except ValueError as error:
+        st.warning(f"A keresés nem indult el: {error}.")
+        return
+    except (OSError, sqlite3.Error) as error:
+        st.error(f"A keresés eredménye nem menthető: {error}")
+        return
+    if result.run_id is None:
+        st.info("Nincs találat. Próbálj általánosabb témát vagy hosszabb időtávot.")
+    else:
+        st.success(f"{result.new} új egyedi találat érkezett (összesen {result.found}).")
+        st.session_state.update(run_filter=result.run_id, type_filter=[], platform_filter=[],
+                                status_filter=[], sort_order=SORT_PROMISING, search="")
+    for error in result.errors:
+        st.warning(f"Forráshiba – {error}")
 
 
 def show_refresh() -> None:
@@ -114,6 +160,8 @@ def filter_data(
 
 def sort_data(data: pd.DataFrame, order: str) -> pd.DataFrame:
     """Rendezés; egyezésnél az adatbázis fontossági sorrendje marad."""
+    if order == SORT_PROMISING:
+        return data.sort_values("igeretesseg", ascending=False, kind="stable")
     if order == SORT_PAIN:
         return data.sort_values("fajdalom", ascending=False, na_position="last", kind="stable")
     if order == SORT_STATUS:
@@ -135,25 +183,58 @@ def escape_markdown(text: str) -> str:
 
 def to_csv(data: pd.DataFrame) -> bytes:
     """Letölthető CSV; a képletnek látszó cellákat az Excel nem futtatja le."""
-    data = data.drop(columns=["id", "first_seen"])
-    text_columns = data.columns.drop("fajdalom")
+    data = data.drop(columns=HIDDEN_COLUMNS)
+    text_columns = data.columns.drop(["fajdalom", "upvote", "hozzaszolas", "igeretesseg"])
     data[text_columns] = data[text_columns].map(clean)
     return data.to_csv(index=False).encode("utf-8-sig")
 
 
+def show_activity(data: pd.DataFrame) -> None:
+    """AI nélküli áttekintés: fájdalomjelek és a posztok heti száma."""
+    signals = data.loc[data["jelek"] != "", "jelek"].str.split(", ").explode().value_counts()
+    dates = pd.to_datetime(data["datum"], format="%Y-%m-%d", errors="coerce").dropna()
+    left, right = st.columns(2)
+    left.subheader("Fájdalomjelek a szövegben")
+    if signals.empty:
+        left.caption("A találatok szövegében nincs ismert fájdalomjel.")
+    else:
+        counts = signals.rename_axis("Jel").reset_index(name="Találat")
+        left.bar_chart(
+            counts, x="Jel", y="Találat", x_label="", y_label="Találatok száma", horizontal=True,
+            sort="-Találat", color=CHART_COLOR, height=80 + 40 * len(counts),
+            alt="Találatok száma fájdalomjelenként",
+        )
+    right.subheader("Posztok hetente")
+    if dates.empty:
+        right.caption("A találatoknak nincs ismert dátuma.")
+    else:
+        # A hét hétfővel kezdődik; a kimaradt hetek nullával szerepelnek.
+        weeks = (dates - pd.to_timedelta(dates.dt.weekday, unit="D")).value_counts()
+        weeks = weeks.reindex(pd.date_range(weeks.index.min(), weeks.index.max(), freq="7D"), fill_value=0)
+        right.bar_chart(
+            pd.DataFrame({"Hét": weeks.index.strftime("%Y-%m-%d"), "Poszt": weeks.to_numpy()}),
+            x="Hét", y="Poszt", x_label="A hét kezdete", y_label="Posztok száma",
+            color=CHART_COLOR, height=300, alt="Posztok száma hetente",
+        )
+        if missing := len(data) - len(dates):
+            right.caption(f"{missing} találatnak nincs dátuma, ezek itt nem szerepelnek.")
+
+
 def show_distribution(data: pd.DataFrame, any_scored: bool) -> None:
-    """Iparág és típus szerinti eloszlás a már pontozott találatokból."""
-    st.header("Iparágak és lehetőségek")
+    """Iparág és típus szerinti eloszlás; AI-pontszám nélkül kulcsszavas áttekintés."""
     scored = data[data["lehetoseg"] != ""]
+    st.header("Aktivitás és fájdalomjelek" if scored.empty else "Iparágak és lehetőségek")
     if scored.empty:
         if any_scored:
             st.info("A szűrésnek megfelelő találatok között nincs AI-pontozott.")
         else:
             manual = int((data["otlet"] != "").sum())
             st.info(
-                "Még nincs AI-pontozás, ezért az eloszlás nem látható. "
+                "Még nincs AI-pontozás, ezért kulcsszavas áttekintés látható. "
                 f"Kézi elemzés a szűrt találatok közül {manual} darabhoz van."
             )
+        if not data.empty:
+            show_activity(data)
         return
     st.caption(f"{len(scored)} pontozott találat a szűrésnek megfelelő {len(data)} közül")
     for area, column, title in zip(st.columns(2), ["iparag", "lehetoseg"], ["Iparág", "Lehetőség típusa"]):
@@ -161,7 +242,7 @@ def show_distribution(data: pd.DataFrame, any_scored: bool) -> None:
         area.subheader(title)
         area.bar_chart(
             counts, x=title, y="Találat", x_label="", y_label="Találatok száma",
-            horizontal=True, sort="-Találat", color="#257de0", height=80 + 40 * len(counts),
+            horizontal=True, sort="-Találat", color=CHART_COLOR, height=80 + 40 * len(counts),
             alt=f"Pontozott találatok száma {title.lower()} szerint",
         )
 
@@ -182,13 +263,20 @@ def show_score(row: dict) -> None:
 
 
 def show_card(row: dict) -> None:
-    """Egy összefoglalt probléma kártyája."""
+    """Egy találat kártyája."""
     with st.container(border=True):
         st.markdown(f"#### {escape_markdown(row['problema'])}")
         details = [row["platform"], row["forras"], row["datum"]]
         st.caption(escape_markdown(" · ".join(value for value in details if value)))
         if row["lehetoseg"]:
             show_score(row)
+        elif row["tipus"] == RAW_TYPE:
+            with st.container(horizontal=True):
+                st.badge(f"Ígéretesség: {row['igeretesseg']}/100", color="blue")
+                for signal in filter(None, row["jelek"].split(", ")):
+                    st.badge(signal, color="gray")
+            activity = [(row["upvote"], "pont"), (row["hozzaszolas"], "hozzászólás")]
+            st.caption(" · ".join(f"{count} {label}" for count, label in activity if not pd.isna(count)))
         if row["otlet"]:
             audience, capital = st.columns(2)
             audience.markdown(f"**Célcsoport**  \n{escape_markdown(row['celcsoport'])}")
@@ -219,6 +307,7 @@ st.title("Market Gap Finder")
 
 # Az adatok betöltése előtt, hogy hiányzó vagy üres adatbázisnál is elérhető legyen.
 with st.sidebar:
+    show_research()
     show_refresh()
 if status_error := st.session_state.pop("status_error", None):
     st.error(f"A státusz mentése nem sikerült: {status_error}")
@@ -242,24 +331,27 @@ with st.sidebar:
         for run in runs.to_dict("records")
     }
     selected_run = st.selectbox(
-        "Kutatás / Futás", [None, *run_labels], format_func=lambda run: run_labels.get(run, "Mind")
+        "Kutatás / Futás", [None, *run_labels], format_func=lambda run: run_labels.get(run, "Mind"),
+        key="run_filter",
     )
     types = options(df["tipus"])
+    st.session_state.setdefault("type_filter", [SUMMARY_TYPE] if SUMMARY_TYPE in types else [])
     selected_types = st.multiselect(
         "Találat típusa",
         types,
-        default=[SUMMARY_TYPE] if SUMMARY_TYPE in types else [],
         placeholder="Mind",
+        key="type_filter",
     )
     selected_platforms = st.multiselect(
-        "Platform", options(df["platform"]), placeholder="Mind"
+        "Platform", options(df["platform"]), placeholder="Mind", key="platform_filter"
     )
-    selected_statuses = st.multiselect("Státusz", STATUSES, placeholder="Mind")
+    selected_statuses = st.multiselect("Státusz", STATUSES, placeholder="Mind", key="status_filter")
     sort_order = st.selectbox(
-        "Rendezés", [SORT_NEWEST, SORT_PAIN, SORT_STATUS],
-        help="Legfrissebb: a poszt dátuma, ennek hiányában az első felbukkanás napja szerint.",
+        "Rendezés", [SORT_NEWEST, SORT_PROMISING, SORT_PAIN, SORT_STATUS], key="sort_order",
+        help="Legfrissebb: a poszt dátuma, ennek hiányában az első felbukkanás napja szerint. "
+             "Legígéretesebb: fájdalomjelek és aktivitás alapján, AI nélkül.",
     )
-    search = st.text_input("Keresés", placeholder="pl. számla, admin, scheduling")
+    search = st.text_input("Keresés", placeholder="pl. számla, admin, scheduling", key="search")
 
 # A nyers szekció a típusszűrőtől függetlenül mindig elérhető marad az oldal alján.
 in_run = df
@@ -273,11 +365,25 @@ raw = matching[matching["tipus"] == RAW_TYPE]
 
 show_distribution(matching, any_scored=bool((df["lehetoseg"] != "").any()))
 
-if not selected_types or SUMMARY_TYPE in selected_types:
+# Az élő kutatás csak nyers találatot ad, ilyenkor az üres összefoglaló szekció kimarad.
+if (not selected_types and not (summaries.empty and len(raw))) or SUMMARY_TYPE in selected_types:
     st.header("Top fájdalompontok és üzleti tanulságok")
     if summaries.empty:
         st.info("Nincs a szűrésnek megfelelő összefoglalt probléma.")
     for card in summaries.to_dict("records"):
+        show_card(card)
+
+if (not selected_types or RAW_TYPE in selected_types) and len(raw):
+    st.header("Legígéretesebb nyers találatok")
+    # Az elvetettek csak akkor látszanak, ha a státuszszűrő kifejezetten kéri őket.
+    kept = raw if selected_statuses else raw[raw["statusz"] != "elvetve"]
+    promising = sort_data(kept, SORT_PROMISING).head(RAW_CARDS)
+    st.caption(
+        f"{len(promising)} a szűrésnek megfelelő {len(raw)} nyers találatból"
+        f"{'' if selected_statuses else ', az elvetettek nélkül'}. "
+        "A sorrend kulcsszavak és aktivitás alapján készült, AI nélkül, ezért csak kiindulópont."
+    )
+    for card in promising.to_dict("records"):
         show_card(card)
 
 st.download_button(
@@ -296,7 +402,7 @@ with st.expander(
         st.info("Nincs a szűrésnek megfelelő nyers találat.")
     else:
         st.dataframe(
-            raw.drop(columns=["id", "first_seen", "tipus", *BUSINESS_COLUMNS, "versenytars"]),
+            raw.drop(columns=[*HIDDEN_COLUMNS, "tipus", *BUSINESS_COLUMNS, "versenytars"]),
             hide_index=True,
             column_config={
                 "problema": st.column_config.TextColumn("Poszt címe", width="large"),
@@ -305,6 +411,10 @@ with st.expander(
                 "forras": "Forrás",
                 "datum": "Dátum",
                 "statusz": "Státusz",
+                "upvote": "Pont",
+                "hozzaszolas": "Hozzászólás",
+                "igeretesseg": st.column_config.NumberColumn("Ígéretesség (0–100)"),
+                "jelek": "Fájdalomjelek",
                 "iparag": "Iparág",
                 "lehetoseg": "Lehetőség típusa",
                 "fajdalom": st.column_config.NumberColumn("Fájdalom (1–5)"),

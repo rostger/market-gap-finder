@@ -94,7 +94,9 @@ RETURNING id
 # ezért mindkettőből külön a legfrissebbet vesszük. A sorrend a fontosságot követi.
 GAPS_QUERY = """
 SELECT g.id, g.problema, COALESCE(NULLIF(g.leiras, ''), g.full_text) AS leiras, g.tipus,
-       g.platform, g.forras, COALESCE(g.published_at, '') AS datum, g.link, g.statusz,
+       g.platform, g.forras, COALESCE(g.published_at, '') AS datum, g.link, g.statusz, g.full_text,
+       (SELECT MAX(score) FROM sightings WHERE gap_id = g.id) AS upvote,
+       (SELECT MAX(comments) FROM sightings WHERE gap_id = g.id) AS hozzaszolas,
        b.celcsoport, b.kezdotoke, b.otlet, b.tanulsag, b.alap,
        s.iparag, s.lehetoseg, s.fajdalom, s.versenytars, s.idezet,
        (SELECT MIN(r.started_at) FROM sightings x JOIN runs r ON r.id = x.run_id
@@ -105,7 +107,7 @@ LEFT JOIN analyses b ON b.id = (
 LEFT JOIN analyses s ON s.id = (
     SELECT MAX(id) FROM analyses WHERE gap_id = g.id AND lehetoseg IS NOT NULL)
 ORDER BY s.fajdalom DESC NULLS LAST, g.tipus = 'összefoglalt probléma' DESC, b.id IS NULL,
-         (SELECT MAX(comments) FROM sightings WHERE gap_id = g.id) DESC NULLS LAST, g.id
+         hozzaszolas DESC NULLS LAST, g.id
 """
 
 
@@ -144,20 +146,21 @@ def backup(path=DB_FILE):
     partial.replace(target)
 
 
-def store_run(conn, topic, source_file, started_at, rows):
+def store_run(conn, topic, source_file, started_at, rows, error=None):
     """Egy futás mentése egy tranzakcióban; `rows` kulcsa a link_key.
 
     Ugyanaz a fájl újratöltve a meglévő futást frissíti, így az utólag hozzáírt
-    összefoglalók is bekerülnek. Visszaadja az új posztok számát.
+    összefoglalók is bekerülnek. Élő kutatásnál a `source_file` None, ez mindig új futás.
+    Az `error` a részleges forráshiba. Visszaadja a futás azonosítóját és az új posztok számát.
     """
     with conn:
         before = conn.execute("SELECT COUNT(*) FROM gaps").fetchone()[0]
         run_id = conn.execute(
-            """INSERT INTO runs (topic, source_file, started_at, status) VALUES (?, ?, ?, 'ok')
+            """INSERT INTO runs (topic, source_file, started_at, status, error) VALUES (?, ?, ?, 'ok', ?)
                ON CONFLICT (source_file) DO UPDATE SET
-                   topic = excluded.topic, status = 'ok', error = NULL
+                   topic = excluded.topic, status = 'ok', error = excluded.error
                RETURNING id""",
-            (topic, source_file, started_at),
+            (topic, source_file, started_at, error),
         ).fetchone()[0]
         for key, row in rows.items():
             gap_id = conn.execute(UPSERT_GAP, {**row, "link_key": key}).fetchone()[0]
@@ -168,7 +171,7 @@ def store_run(conn, topic, source_file, started_at, rows):
                        comments = COALESCE(excluded.comments, comments)""",
                 (run_id, gap_id, row.get("score"), row.get("comments")),
             )
-        return conn.execute("SELECT COUNT(*) FROM gaps").fetchone()[0] - before
+        return run_id, conn.execute("SELECT COUNT(*) FROM gaps").fetchone()[0] - before
 
 
 def store_full_texts(conn, texts):
