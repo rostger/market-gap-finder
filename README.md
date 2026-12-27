@@ -50,6 +50,12 @@ python3 score_gaps.py --dry-run     # show what would be sent
 python3 score_gaps.py --limit 10    # score up to 10 findings
 ```
 
+To browse everything in `gaps.db`, with filters by research run, finding type and platform:
+
+```bash
+streamlit run app.py
+```
+
 To import the existing CSV files, including the manual analyses (safe to repeat):
 
 ```bash
@@ -67,6 +73,7 @@ Some sources need an API key; the skill stores keys outside this repository, in 
 | `parse_gaps.py` | Parses research files, saves them to `gaps.db`, and reports missing, empty or unreadable input with clear error messages. |
 | `gaps_db.py` | Database schema, daily backup and deduplicated saving. |
 | `score_gaps.py` | Assigns industry, opportunity type and a 1–5 pain score with Claude, and saves them to `gaps.db`. |
+| `app.py` | Streamlit dashboard for `gaps.db`: key figures, industry and opportunity charts, finding cards and CSV download. |
 | `import_csv.py` | Repeatable import of `market_gaps.csv` and `uzleti_elemzes.csv`. |
 | `market_gaps.csv` | Sample output with 26 Reddit findings on small business admin and AI automation. |
 | `szamlaszinkron-teszt.md` | One-page, two-week market test (in Hungarian) for an invoice-to-project-sheet sync aimed at small Hungarian companies. |
