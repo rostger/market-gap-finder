@@ -5,14 +5,15 @@ Finds real user pain points and potential business opportunities in recent onlin
 ## How it works
 
 1. **Research:** the `last30days` skill, run from Claude Code, collects recent discussions from sources such as Reddit, Hacker News and GitHub, and saves them as Markdown in `~/Documents/Last30Days/`.
-2. **Extract:** `parse_gaps.py` reads the most recently modified research file and writes the findings to `market_gaps.csv`.
+2. **Extract:** `parse_gaps.py` reads the research files that have not been loaded yet, plus the newest one, and stores the findings in a local SQLite database, `gaps.db`, without duplicate posts. It also writes the newest run to `market_gaps.csv`.
 3. **Validate:** promising gaps become short, testable experiments, such as `szamlaszinkron-teszt.md`.
 
 ## Tech stack
 
 - **Python 3.12+**: required by the skill; `parse_gaps.py` uses only the standard library
 - **[Claude Code](https://claude.com/claude-code)** with the `last30days` skill
-- **Markdown and CSV** for all inputs and outputs
+- **Claude API** for scoring (`score_gaps.py`)
+- **Markdown** input, **SQLite** history and **CSV** output
 
 ## Quick start
 
@@ -33,13 +34,61 @@ Then extract the findings:
 python3 parse_gaps.py
 ```
 
-Each run overwrites `market_gaps.csv`. Some sources need an API key; the skill stores keys outside this repository, in `~/.config/last30days/.env`.
+Each run adds to `gaps.db` and overwrites `market_gaps.csv`. Loading the same file again updates its run instead of duplicating it. To load specific files into the database only:
+
+```bash
+python3 parse_gaps.py path/to/file.md
+```
+
+The Markdown files hold only short excerpts. After each load, `parse_gaps.py` therefore also copies the longer post text from the skill's `~/.config/last30days/last-report.json` into `gaps.full_text`. The skill overwrites that report on every research run, so run `parse_gaps.py` before starting the next one. This text can still be cut off (Reddit posts at about 500 characters) and can include comments.
+
+To categorize findings that have not been scored yet (needs `pip install -r requirements.txt` and Claude API access, which is billed):
+
+```bash
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+python3 score_gaps.py --dry-run     # show what would be sent
+python3 score_gaps.py --limit 10    # score up to 10 findings
+```
+
+To browse everything in `gaps.db`, with filters by research run, finding type, platform and your own status:
+
+```bash
+streamlit run app.py
+```
+
+- **Status:** mark each card as `új` (new), `vizsgálom` (investigating) or `elvetve` (rejected). It is saved in `gaps.db`, survives reloads and can be filtered in the sidebar.
+- **Sorting:** newest first, highest pain score first, or by status.
+- **"Adatok frissítése" button:** runs `parse_gaps.py` on the new local research files. It starts no research and makes no AI calls.
+
+To create the weekly summary (new findings, top 3 problems, items under investigation), without AI calls:
+
+```bash
+python3 weekly_report.py              # writes reports/latest_report.md and prints it
+python3 weekly_report.py --telegram   # also sends it to Telegram
+```
+
+The report covers the last 7 days, or the latest run if nothing new came in. Sending needs the `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` environment variables; without them the report is only saved and printed. Keep both outside the repository.
+
+To import the existing CSV files, including the manual analyses (safe to repeat):
+
+```bash
+python3 import_csv.py
+```
+
+The first change each day saves a copy of the database in `backups/`. Neither the database nor the backups are tracked in git.
+
+Some sources need an API key; the skill stores keys outside this repository, in `~/.config/last30days/.env`.
 
 ## Files
 
 | File | Description |
 |---|---|
-| `parse_gaps.py` | Parses the latest research file, removes duplicate links, and reports missing, empty or unreadable input with clear error messages. |
+| `parse_gaps.py` | Parses research files, saves them to `gaps.db`, and reports missing, empty or unreadable input with clear error messages. |
+| `gaps_db.py` | Database schema, daily backup and deduplicated saving. |
+| `score_gaps.py` | Assigns industry, opportunity type and a 1–5 pain score with Claude, and saves them to `gaps.db`. |
+| `app.py` | Streamlit dashboard for `gaps.db`: key figures, industry and opportunity charts, finding cards and CSV download. |
+| `weekly_report.py` | Weekly Markdown summary from `gaps.db`, with optional Telegram delivery. |
+| `import_csv.py` | Repeatable import of `market_gaps.csv` and `uzleti_elemzes.csv`. |
 | `market_gaps.csv` | Sample output with 26 Reddit findings on small business admin and AI automation. |
 | `szamlaszinkron-teszt.md` | One-page, two-week market test (in Hungarian) for an invoice-to-project-sheet sync aimed at small Hungarian companies. |
 | `CLAUDE.md` | Project instructions for Claude Code (in Hungarian). |
@@ -65,4 +114,4 @@ Research is powered by **[mvanhorn/last30days-skill](https://github.com/mvanhorn
 
 ## License
 
-The project's own code (`parse_gaps.py`) is released under the [MIT License](LICENSE). The bundled skill is covered by [its own MIT License](.claude/skills/last30days/LICENSE). The market test document and research data are not covered by either license.
+The project's own code is released under the [MIT License](LICENSE). The bundled skill is covered by [its own MIT License](.claude/skills/last30days/LICENSE). The market test document and research data are not covered by either license.
