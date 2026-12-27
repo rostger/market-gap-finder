@@ -3,9 +3,11 @@
 
 Paraméter nélkül a legfrissebb fájlt tölti be, és abból a market_gaps.csv-t is frissíti.
 Régebbi fájlok pótlása (csak adatbázisba): python3 parse_gaps.py fájl.md [fájl2.md ...]
+A Markdown csak kivonatot tartalmaz, a hosszabb szöveg a skill JSON-riportjából jön.
 """
 
 import csv
+import json
 import re
 import sqlite3
 import sys
@@ -13,9 +15,11 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlparse
 
-from gaps_db import DB_FILE, backup, connect, store_failure, store_run, utc_iso
+from gaps_db import DB_FILE, backup, connect, store_failure, store_full_texts, store_run, utc_iso
 
 INPUT_DIR = Path.home() / "Documents" / "Last30Days"
+# A skill minden kutatáskor felülírja, ezért a következő kutatás előtt kell betölteni.
+REPORT_FILE = Path.home() / ".config" / "last30days" / "last-report.json"
 OUTPUT_FILE = Path(__file__).resolve().parent / "market_gaps.csv"
 FIELDS = ["problema", "leiras", "tipus", "platform", "forras", "datum", "link"]
 
@@ -133,6 +137,36 @@ def parse(text):
     return list(rows.values()), warnings
 
 
+def read_full_texts(path):
+    """Posztszövegek a skill JSON-riportjából, link_key szerint."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    texts = {}
+    try:
+        reports = [entry["report"] for entry in data["reports"]] if "reports" in data else [data]
+        for report in reports:
+            for items in report["items_by_source"].values():
+                for item in items:
+                    # Felhasználónevet nem tárolunk.
+                    text = re.sub(r"\bu/[\w-]+", "u/…", item.get("body") or "").strip()
+                    key = link_key(item["url"])
+                    only_title = text == (item.get("title") or "").strip()
+                    if not only_title and len(text) > len(texts.get(key, "")):
+                        texts[key] = text
+    except (AttributeError, KeyError, TypeError) as error:
+        raise ValueError(f"{path.name}: ismeretlen riportszerkezet ({error!r})") from error
+    return texts
+
+
+def load_full_texts(conn, path):
+    """A szöveg csak kiegészítés: hibás riport miatt a betöltés nem áll le."""
+    try:
+        updated = store_full_texts(conn, read_full_texts(path))
+    except (OSError, ValueError) as error:
+        print(f"Figyelem: a posztok szövege nem tölthető be: {error}", file=sys.stderr)
+        return
+    print(f"{path.name}: {updated} posztnál új vagy hosszabb szöveg mentve.")
+
+
 def clean(value):
     """CSV-cella: egysoros szöveg; a képletnek látszó cellát az Excel ne futtassa le."""
     value = " ".join(value.split())
@@ -171,11 +205,15 @@ def load(conn, source):
 
 def main(args):
     try:
-        sources = [Path(arg) for arg in args] or [find_latest(INPUT_DIR)]
+        paths = [Path(arg) for arg in args] or [find_latest(INPUT_DIR), REPORT_FILE]
+        sources = [path for path in paths if path.suffix != ".json"]
+        reports = [path for path in paths if path.suffix == ".json"]
         backup()
         with closing(connect()) as conn:
             for source in sources:
                 rows = load(conn, source)
+            for report in reports:
+                load_full_texts(conn, report)
         print(f"Adatbázis: {DB_FILE}")
         if not args:
             save(rows, OUTPUT_FILE)

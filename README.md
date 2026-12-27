@@ -12,6 +12,7 @@ Finds real user pain points and potential business opportunities in recent onlin
 
 - **Python 3.12+**: required by the skill; `parse_gaps.py` uses only the standard library
 - **[Claude Code](https://claude.com/claude-code)** with the `last30days` skill
+- **Claude API** for scoring (`score_gaps.py`)
 - **Markdown** input, **SQLite** history and **CSV** output
 
 ## Quick start
@@ -39,6 +40,16 @@ Each run adds to `gaps.db` and overwrites `market_gaps.csv`. Loading the same fi
 python3 parse_gaps.py path/to/older-file.md
 ```
 
+The Markdown files hold only short excerpts. After each load, `parse_gaps.py` therefore also copies the longer post text from the skill's `~/.config/last30days/last-report.json` into `gaps.full_text`. The skill overwrites that report on every research run, so run `parse_gaps.py` before starting the next one. This text can still be cut off (Reddit posts at about 500 characters) and can include comments.
+
+To categorize findings that have not been scored yet (needs `pip install -r requirements.txt` and Claude API access, which is billed):
+
+```bash
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+python3 score_gaps.py --dry-run     # show what would be sent
+python3 score_gaps.py --limit 10    # score up to 10 findings
+```
+
 To import the existing CSV files, including the manual analyses (safe to repeat):
 
 ```bash
@@ -55,6 +66,7 @@ Some sources need an API key; the skill stores keys outside this repository, in 
 |---|---|
 | `parse_gaps.py` | Parses research files, saves them to `gaps.db`, and reports missing, empty or unreadable input with clear error messages. |
 | `gaps_db.py` | Database schema, daily backup and deduplicated saving. |
+| `score_gaps.py` | Assigns industry, opportunity type and a 1–5 pain score with Claude, and saves them to `gaps.db`. |
 | `import_csv.py` | Repeatable import of `market_gaps.csv` and `uzleti_elemzes.csv`. |
 | `market_gaps.csv` | Sample output with 26 Reddit findings on small business admin and AI automation. |
 | `szamlaszinkron-teszt.md` | One-page, two-week market test (in Hungarian) for an invoice-to-project-sheet sync aimed at small Hungarian companies. |

@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS gaps (
     tipus        TEXT NOT NULL CHECK (tipus IN ('nyers találat', 'összefoglalt probléma')),
     platform     TEXT NOT NULL,
     forras       TEXT NOT NULL DEFAULT '',
-    published_at TEXT
+    published_at TEXT,
+    full_text    TEXT NOT NULL DEFAULT '' -- a mentett leghosszabb szöveg (poszt, esetleg hozzászólások)
 );
 
 -- Melyik futásban bukkant fel a poszt: ez a trendek alapja.
@@ -52,12 +53,22 @@ CREATE TABLE IF NOT EXISTS analyses (
     tanulsag    TEXT,
     alap        TEXT NOT NULL,            -- mire épül: teljes szál, kivonat vagy csak összefoglaló
     keszitette  TEXT NOT NULL,            -- modell és promptverzió, vagy 'kézi'
-    created_at  TEXT NOT NULL
+    created_at  TEXT NOT NULL,
+    idezet      TEXT,                     -- a pontszámot alátámasztó, szó szerinti idézet
+    input_hash  TEXT                      -- az elemzett szöveg lenyomata: változott-e azóta
 );
 
 CREATE INDEX IF NOT EXISTS idx_analyses_gap ON analyses (gap_id, created_at);
 """
 
+# Régebbi adatbázisból hiányozható oszlopok; a meglévő sorokhoz nem nyúl.
+NEW_COLUMNS = [
+    ("gaps", "full_text", "TEXT NOT NULL DEFAULT ''"),
+    ("analyses", "idezet", "TEXT"),
+    ("analyses", "input_hash", "TEXT"),
+]
+
+# A full_text szándékosan nincs itt: csak a store_full_texts() írja.
 # Ismert posztnál a nyers cím nem írhatja felül a már összefoglalt problémát,
 # és üres érték sem törölhet korábban mentett adatot.
 UPSERT_GAP = """
@@ -82,11 +93,15 @@ def utc_iso(timestamp=None):
 
 
 def connect(path=DB_FILE):
-    """Megnyitja az adatbázist, és létrehozza a hiányzó táblákat."""
+    """Megnyitja az adatbázist, és létrehozza a hiányzó táblákat és oszlopokat."""
     conn = sqlite3.connect(path)
     try:
         conn.execute("PRAGMA foreign_keys = ON")
         conn.executescript(SCHEMA)
+        for table, column, definition in NEW_COLUMNS:
+            existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            if column not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
     except sqlite3.Error:
         conn.close()
         raise
@@ -131,6 +146,22 @@ def store_run(conn, topic, source_file, started_at, rows):
                 (run_id, gap_id, row.get("score"), row.get("comments")),
             )
         return conn.execute("SELECT COUNT(*) FROM gaps").fetchone()[0] - before
+
+
+def store_full_texts(conn, texts):
+    """Teljes szövegek mentése már ismert posztokhoz; `texts` kulcsa a link_key.
+
+    Csak a full_text oszlopot írja, így összefoglalót nem módosíthat, és hosszabb
+    szöveget rövidebbre nem cserél. Visszaadja a frissített posztok számát.
+    """
+    with conn:
+        return sum(
+            conn.execute(
+                "UPDATE gaps SET full_text = ? WHERE link_key = ? AND length(full_text) < length(?)",
+                (text, key, text),
+            ).rowcount
+            for key, text in texts.items()
+        )
 
 
 def store_failure(conn, topic, source_file, started_at, error):

@@ -35,7 +35,8 @@ CREATE TABLE gaps (
     tipus        TEXT NOT NULL CHECK (tipus IN ('nyers találat', 'összefoglalt probléma')),
     platform     TEXT NOT NULL,
     forras       TEXT NOT NULL DEFAULT '',
-    published_at TEXT
+    published_at TEXT,
+    full_text    TEXT NOT NULL DEFAULT '' -- a mentett leghosszabb szöveg (poszt, esetleg hozzászólások)
 );
 
 -- Melyik futásban bukkant fel a poszt: ez a trendek alapja.
@@ -61,7 +62,9 @@ CREATE TABLE analyses (
     tanulsag    TEXT,
     alap        TEXT NOT NULL,            -- mire épül: teljes szál, kivonat vagy csak összefoglaló
     keszitette  TEXT NOT NULL,            -- modell és promptverzió, vagy 'kézi'
-    created_at  TEXT NOT NULL
+    created_at  TEXT NOT NULL,
+    idezet      TEXT,                     -- a pontszámot alátámasztó, szó szerinti idézet
+    input_hash  TEXT                      -- az elemzett szöveg lenyomata: változott-e azóta
 );
 
 CREATE INDEX idx_analyses_gap ON analyses (gap_id, created_at);
