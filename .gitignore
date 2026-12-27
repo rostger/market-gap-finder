@@ -1,0 +1,14 @@
+# Titkok
+.env
+.env.*
+*.env
+!.env.example
+*.pem
+*.key
+.claude/settings.local.json
+
+# Python / macOS
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
