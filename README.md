@@ -1,0 +1,64 @@
+# Market Gap Finder
+
+Finds real user pain points and potential business opportunities in recent online discussions, and turns the raw research into a clean, filterable CSV.
+
+## How it works
+
+1. **Research:** the `last30days` skill, run from Claude Code, collects recent discussions from sources such as Reddit, Hacker News and GitHub, and saves them as Markdown in `~/Documents/Last30Days/`.
+2. **Extract:** `parse_gaps.py` reads the most recently modified research file and writes the findings to `market_gaps.csv`.
+3. **Validate:** promising gaps become short, testable experiments, such as `szamlaszinkron-teszt.md`.
+
+## Tech stack
+
+- **Python 3.12+**: required by the skill; `parse_gaps.py` uses only the standard library
+- **[Claude Code](https://claude.com/claude-code)** with the `last30days` skill
+- **Markdown and CSV** for all inputs and outputs
+
+## Quick start
+
+```bash
+git clone https://github.com/rostger/market-gap-finder.git
+cd market-gap-finder
+```
+
+Open the folder in Claude Code and run a research query:
+
+```text
+/last30days small business admin automation
+```
+
+Then extract the findings:
+
+```bash
+python3 parse_gaps.py
+```
+
+Each run overwrites `market_gaps.csv`. Some sources need an API key; the skill stores keys outside this repository, in `~/.config/last30days/.env`.
+
+## Files
+
+| File | Description |
+|---|---|
+| `parse_gaps.py` | Parses the latest research file, removes duplicate links, and reports missing, empty or unreadable input with clear error messages. |
+| `market_gaps.csv` | Sample output with 26 Reddit findings on small business admin and AI automation. |
+| `szamlaszinkron-teszt.md` | One-page, two-week market test (in Hungarian) for an invoice-to-project-sheet sync aimed at small Hungarian companies. |
+| `CLAUDE.md` | Project instructions for Claude Code (in Hungarian). |
+| `.claude/skills/last30days/` | Bundled copy of the third-party research skill. |
+
+### CSV columns
+
+| Column | Meaning |
+|---|---|
+| `problema` | Problem summary or original post title |
+| `leiras` | Excerpt, if available |
+| `tipus` | `összefoglalt probléma` (summarized problem) or `nyers találat` (raw, unreviewed finding) |
+| `platform` | Source platform |
+| `forras` | Community or publisher |
+| `datum` | Publication date, if available |
+| `link` | Source URL |
+
+Raw findings are leads, not validated market gaps. Check the source before acting on them.
+
+## Credits
+
+Research is powered by **[mvanhorn/last30days-skill](https://github.com/mvanhorn/last30days-skill)**. The copy in `.claude/skills/last30days/` is © 2026 Matt Van Horn, released under the [MIT License](https://github.com/mvanhorn/last30days-skill/blob/main/LICENSE). The exact version is pinned in `skills-lock.json`.
