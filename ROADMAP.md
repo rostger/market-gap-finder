@@ -36,7 +36,8 @@ CREATE TABLE gaps (
     platform     TEXT NOT NULL,
     forras       TEXT NOT NULL DEFAULT '',
     published_at TEXT,
-    full_text    TEXT NOT NULL DEFAULT '' -- a mentett leghosszabb szöveg (poszt, esetleg hozzászólások)
+    full_text    TEXT NOT NULL DEFAULT '', -- a mentett leghosszabb szöveg (poszt, esetleg hozzászólások)
+    statusz      TEXT NOT NULL DEFAULT 'új' CHECK (statusz IN ('új', 'vizsgálom', 'elvetve'))
 );
 
 -- Melyik futásban bukkant fel a poszt: ez a trendek alapja.

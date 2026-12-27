@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 DB_FILE = Path(__file__).resolve().parent / "gaps.db"
+STATUSES = ["új", "vizsgálom", "elvetve"]  # a gaps.statusz megengedett értékei
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -27,7 +28,8 @@ CREATE TABLE IF NOT EXISTS gaps (
     platform     TEXT NOT NULL,
     forras       TEXT NOT NULL DEFAULT '',
     published_at TEXT,
-    full_text    TEXT NOT NULL DEFAULT '' -- a mentett leghosszabb szöveg (poszt, esetleg hozzászólások)
+    full_text    TEXT NOT NULL DEFAULT '', -- a mentett leghosszabb szöveg (poszt, esetleg hozzászólások)
+    statusz      TEXT NOT NULL DEFAULT 'új' CHECK (statusz IN ('új', 'vizsgálom', 'elvetve'))
 );
 
 -- Melyik futásban bukkant fel a poszt: ez a trendek alapja.
@@ -64,11 +66,13 @@ CREATE INDEX IF NOT EXISTS idx_analyses_gap ON analyses (gap_id, created_at);
 # Régebbi adatbázisból hiányozható oszlopok; a meglévő sorokhoz nem nyúl.
 NEW_COLUMNS = [
     ("gaps", "full_text", "TEXT NOT NULL DEFAULT ''"),
+    ("gaps", "statusz", "TEXT NOT NULL DEFAULT 'új' CHECK (statusz IN ('új', 'vizsgálom', 'elvetve'))"),
     ("analyses", "idezet", "TEXT"),
     ("analyses", "input_hash", "TEXT"),
 ]
 
-# A full_text szándékosan nincs itt: csak a store_full_texts() írja.
+# A full_text és a statusz szándékosan nincs itt: csak a store_full_texts() és a
+# store_status() írja őket, így az újratöltés nem törli a saját státuszt.
 # Ismert posztnál a nyers cím nem írhatja felül a már összefoglalt problémát,
 # és üres érték sem törölhet korábban mentett adatot.
 UPSERT_GAP = """
@@ -162,6 +166,12 @@ def store_full_texts(conn, texts):
             ).rowcount
             for key, text in texts.items()
         )
+
+
+def store_status(conn, gap_id, status):
+    """A találat saját státuszának mentése."""
+    with conn:
+        conn.execute("UPDATE gaps SET statusz = ? WHERE id = ?", (status, gap_id))
 
 
 def store_failure(conn, topic, source_file, started_at, error):

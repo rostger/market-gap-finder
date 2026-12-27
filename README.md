@@ -50,11 +50,13 @@ python3 score_gaps.py --dry-run     # show what would be sent
 python3 score_gaps.py --limit 10    # score up to 10 findings
 ```
 
-To browse everything in `gaps.db`, with filters by research run, finding type and platform:
+To browse everything in `gaps.db`, with filters by research run, finding type, platform and your own status:
 
 ```bash
 streamlit run app.py
 ```
+
+Each card has a status (`új`, `vizsgálom`, `elvetve`) that is saved in `gaps.db`. The "Adatok frissítése" button runs `parse_gaps.py` on the latest local research file; it starts no research and makes no AI calls.
 
 To import the existing CSV files, including the manual analyses (safe to repeat):
 

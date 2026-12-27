@@ -1,14 +1,17 @@
 """Streamlit dashboard a gaps.db böngészéséhez."""
 
+import os
 import re
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from datetime import datetime
 
 import pandas as pd
 import streamlit as st
 
-from gaps_db import DB_FILE, connect
+from gaps_db import DB_FILE, STATUSES, backup, connect, store_status
 from parse_gaps import clean
 
 BUSINESS_COLUMNS = ["celcsoport", "kezdotoke", "otlet", "tanulsag", "alap"]
@@ -20,7 +23,7 @@ RAW_TYPE = "nyers találat"
 # ezért mindkettőből külön a legfrissebbet vesszük.
 GAPS_QUERY = """
 SELECT g.id, g.problema, COALESCE(NULLIF(g.leiras, ''), g.full_text) AS leiras, g.tipus,
-       g.platform, g.forras, COALESCE(g.published_at, '') AS datum, g.link,
+       g.platform, g.forras, COALESCE(g.published_at, '') AS datum, g.link, g.statusz,
        b.celcsoport, b.kezdotoke, b.otlet, b.tanulsag, b.alap,
        s.iparag, s.lehetoseg, s.fajdalom, s.versenytars, s.idezet
 FROM gaps g
@@ -57,19 +60,60 @@ def load_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     return gaps, runs, sightings
 
 
+def refresh_data() -> None:
+    """A legfrissebb helyi kutatási fájl betöltése; AI-hívás nincs benne."""
+    script = DB_FILE.with_name("parse_gaps.py")
+    try:
+        result = subprocess.run(
+            [sys.executable, str(script)], capture_output=True, text=True, encoding="utf-8",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"}, timeout=60,
+        )
+        success, output = result.returncode == 0, f"{result.stdout}\n{result.stderr}".strip()
+    except (OSError, subprocess.TimeoutExpired) as error:
+        success, output = False, str(error)
+    st.session_state["refresh_result"] = (success, output)
+
+
+def show_refresh() -> None:
+    """Frissítőgomb és a legutóbbi frissítés eredménye."""
+    # A callback az oldal újrafutása előtt lefut, így az már az új adatokat olvassa.
+    st.button("Adatok frissítése", icon=":material/refresh:", width="stretch", on_click=refresh_data,
+              help="A legutóbbi helyi kutatási fájlt tölti be. Nem indít kutatást és AI-pontozást.")
+    if result := st.session_state.pop("refresh_result", None):
+        success, output = result
+        if success:
+            st.success("Az adatok frissültek.")
+        else:
+            st.error("A frissítés nem sikerült.")
+        with st.expander("Részletek", expanded=not success):
+            st.code(output, language=None, wrap_lines=True)
+
+
+def save_status(gap_id: int) -> None:
+    """A kártyán választott státusz mentése."""
+    try:
+        backup()
+        with closing(connect()) as conn:
+            store_status(conn, gap_id, st.session_state[f"status_{gap_id}"])
+    except (OSError, sqlite3.Error) as error:
+        st.session_state["status_error"] = str(error)
+
+
 def local_time(timestamp: str) -> str:
     """Az adatbázis UTC ideje helyi idő szerint."""
     return datetime.fromisoformat(timestamp).astimezone().strftime("%Y-%m-%d %H:%M")
 
 
 def filter_data(
-    data: pd.DataFrame, types: list[str], platforms: list[str], query: str
+    data: pd.DataFrame, types: list[str], platforms: list[str], statuses: list[str], query: str
 ) -> pd.DataFrame:
     """Szűr; az üres választás azt jelenti, hogy nincs szűrés."""
     if types:
         data = data[data["tipus"].isin(types)]
     if platforms:
         data = data[data["platform"].isin(platforms)]
+    if statuses:
+        data = data[data["statusz"].isin(statuses)]
     # Minden beírt szónak szerepelnie kell a sorban, bármelyik szöveges oszlopban.
     text = data["problema"]
     for column in ["leiras", "forras", "celcsoport", "otlet", "tanulsag", "iparag", "lehetoseg"]:
@@ -98,15 +142,19 @@ def to_csv(data: pd.DataFrame) -> bytes:
     return data.to_csv(index=False).encode("utf-8-sig")
 
 
-def show_distribution(data: pd.DataFrame) -> None:
+def show_distribution(data: pd.DataFrame, any_scored: bool) -> None:
     """Iparág és típus szerinti eloszlás a már pontozott találatokból."""
     st.header("Iparágak és lehetőségek")
     scored = data[data["lehetoseg"] != ""]
     if scored.empty:
-        st.info(
-            "A szűrésnek megfelelő találatok között még nincs AI-pontozott. "
-            "Pontozás indítása: `.venv/bin/python score_gaps.py --limit 10`"
-        )
+        if any_scored:
+            st.info("A szűrésnek megfelelő találatok között nincs AI-pontozott.")
+        else:
+            manual = int((data["otlet"] != "").sum())
+            st.info(
+                "Még nincs AI-pontozás, ezért az eloszlás nem látható. "
+                f"Kézi elemzés a szűrt találatok közül {manual} darabhoz van."
+            )
         return
     st.caption(f"{len(scored)} pontozott találat a szűrésnek megfelelő {len(data)} közül")
     for area, column, title in zip(st.columns(2), ["iparag", "lehetoseg"], ["Iparág", "Lehetőség típusa"]):
@@ -153,6 +201,10 @@ def show_card(row: dict) -> None:
             st.markdown(f"**Kivonat a posztból:** {escape_markdown(' '.join(row['leiras'].split())[:500])} …")
         else:
             st.markdown("*Nincs mentett kivonat, a részletek az eredeti posztban olvashatók.*")
+        # Mindig az adatbázis értéke látszik, sikertelen mentés után is.
+        key = f"status_{row['id']}"
+        st.session_state[key] = row["statusz"]
+        st.radio("Státusz", STATUSES, key=key, horizontal=True, on_change=save_status, args=(row["id"],))
         st.link_button("Eredeti poszt megnyitása", row["link"])
 
 
@@ -165,6 +217,12 @@ st.html(
     </style>"""
 )
 st.title("Market Gap Finder")
+
+# Az adatok betöltése előtt, hogy hiányzó vagy üres adatbázisnál is elérhető legyen.
+with st.sidebar:
+    show_refresh()
+if status_error := st.session_state.pop("status_error", None):
+    st.error(f"A státusz mentése nem sikerült: {status_error}")
 
 df, runs, sightings = load_data()
 if df.empty:
@@ -197,18 +255,19 @@ with st.sidebar:
     selected_platforms = st.multiselect(
         "Platform", options(df["platform"]), placeholder="Mind"
     )
+    selected_statuses = st.multiselect("Státusz", STATUSES, placeholder="Mind")
     search = st.text_input("Keresés", placeholder="pl. számla, admin, scheduling")
 
 # A nyers szekció a típusszűrőtől függetlenül mindig elérhető marad az oldal alján.
 in_run = df
 if selected_run is not None:
     in_run = df[df["id"].isin(sightings.loc[sightings["run_id"] == selected_run, "gap_id"])]
-matching = filter_data(in_run, [], selected_platforms, search)
-filtered = filter_data(matching, selected_types, [], "")
+matching = filter_data(in_run, [], selected_platforms, selected_statuses, search)
+filtered = filter_data(matching, selected_types, [], [], "")
 summaries = matching[matching["tipus"] == SUMMARY_TYPE]
 raw = matching[matching["tipus"] == RAW_TYPE]
 
-show_distribution(matching)
+show_distribution(matching, any_scored=bool((df["lehetoseg"] != "").any()))
 
 if not selected_types or SUMMARY_TYPE in selected_types:
     st.header("Top fájdalompontok és üzleti tanulságok")
@@ -241,6 +300,7 @@ with st.expander(
                 "platform": "Platform",
                 "forras": "Forrás",
                 "datum": "Dátum",
+                "statusz": "Státusz",
                 "iparag": "Iparág",
                 "lehetoseg": "Lehetőség típusa",
                 "fajdalom": st.column_config.NumberColumn("Fájdalom (1–5)"),
