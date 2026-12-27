@@ -11,28 +11,15 @@ from datetime import datetime
 import pandas as pd
 import streamlit as st
 
-from gaps_db import DB_FILE, STATUSES, backup, connect, store_status
+from gaps_db import DB_FILE, GAPS_QUERY, STATUSES, backup, connect, store_status
 from parse_gaps import clean
 
 BUSINESS_COLUMNS = ["celcsoport", "kezdotoke", "otlet", "tanulsag", "alap"]
 SUMMARY_TYPE = "összefoglalt probléma"
 RAW_TYPE = "nyers találat"
+SORT_NEWEST, SORT_PAIN, SORT_STATUS = "Legfrissebb", "Legmagasabb fájdalom", "Státusz"
 
 
-# A kézi üzleti elemzés és az AI-pontozás külön sor az analyses táblában,
-# ezért mindkettőből külön a legfrissebbet vesszük.
-GAPS_QUERY = """
-SELECT g.id, g.problema, COALESCE(NULLIF(g.leiras, ''), g.full_text) AS leiras, g.tipus,
-       g.platform, g.forras, COALESCE(g.published_at, '') AS datum, g.link, g.statusz,
-       b.celcsoport, b.kezdotoke, b.otlet, b.tanulsag, b.alap,
-       s.iparag, s.lehetoseg, s.fajdalom, s.versenytars, s.idezet
-FROM gaps g
-LEFT JOIN analyses b ON b.id = (
-    SELECT MAX(id) FROM analyses WHERE gap_id = g.id AND otlet IS NOT NULL)
-LEFT JOIN analyses s ON s.id = (
-    SELECT MAX(id) FROM analyses WHERE gap_id = g.id AND lehetoseg IS NOT NULL)
-ORDER BY s.fajdalom DESC NULLS LAST, b.id IS NULL, g.id
-"""
 RUNS_QUERY = """
 SELECT r.id, r.topic, r.started_at, COUNT(s.gap_id) AS talalat
 FROM runs r LEFT JOIN sightings s ON s.run_id = r.id
@@ -61,7 +48,7 @@ def load_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
 
 
 def refresh_data() -> None:
-    """A legfrissebb helyi kutatási fájl betöltése; AI-hívás nincs benne."""
+    """Az új helyi kutatási fájlok betöltése; AI-hívás nincs benne."""
     script = DB_FILE.with_name("parse_gaps.py")
     try:
         result = subprocess.run(
@@ -78,7 +65,7 @@ def show_refresh() -> None:
     """Frissítőgomb és a legutóbbi frissítés eredménye."""
     # A callback az oldal újrafutása előtt lefut, így az már az új adatokat olvassa.
     st.button("Adatok frissítése", icon=":material/refresh:", width="stretch", on_click=refresh_data,
-              help="A legutóbbi helyi kutatási fájlt tölti be. Nem indít kutatást és AI-pontozást.")
+              help="A helyi mappa új kutatási fájljait tölti be. Nem indít kutatást és AI-pontozást.")
     if result := st.session_state.pop("refresh_result", None):
         success, output = result
         if success:
@@ -125,6 +112,18 @@ def filter_data(
     return data
 
 
+def sort_data(data: pd.DataFrame, order: str) -> pd.DataFrame:
+    """Rendezés; egyezésnél az adatbázis fontossági sorrendje marad."""
+    if order == SORT_PAIN:
+        return data.sort_values("fajdalom", ascending=False, na_position="last", kind="stable")
+    if order == SORT_STATUS:
+        rank = {"vizsgálom": 0, "új": 1, "elvetve": 2}
+        return data.sort_values("statusz", key=lambda column: column.map(rank), kind="stable")
+    # Dátum nélküli posztnál az első felbukkanás napja számít.
+    date = data["datum"].where(data["datum"] != "", data["first_seen"].str[:10])
+    return data.loc[date.sort_values(ascending=False, kind="stable").index]
+
+
 def options(column: pd.Series) -> list[str]:
     return sorted(value for value in column.unique() if value)
 
@@ -136,7 +135,7 @@ def escape_markdown(text: str) -> str:
 
 def to_csv(data: pd.DataFrame) -> bytes:
     """Letölthető CSV; a képletnek látszó cellákat az Excel nem futtatja le."""
-    data = data.drop(columns="id")
+    data = data.drop(columns=["id", "first_seen"])
     text_columns = data.columns.drop("fajdalom")
     data[text_columns] = data[text_columns].map(clean)
     return data.to_csv(index=False).encode("utf-8-sig")
@@ -256,6 +255,10 @@ with st.sidebar:
         "Platform", options(df["platform"]), placeholder="Mind"
     )
     selected_statuses = st.multiselect("Státusz", STATUSES, placeholder="Mind")
+    sort_order = st.selectbox(
+        "Rendezés", [SORT_NEWEST, SORT_PAIN, SORT_STATUS],
+        help="Legfrissebb: a poszt dátuma, ennek hiányában az első felbukkanás napja szerint.",
+    )
     search = st.text_input("Keresés", placeholder="pl. számla, admin, scheduling")
 
 # A nyers szekció a típusszűrőtől függetlenül mindig elérhető marad az oldal alján.
@@ -263,6 +266,7 @@ in_run = df
 if selected_run is not None:
     in_run = df[df["id"].isin(sightings.loc[sightings["run_id"] == selected_run, "gap_id"])]
 matching = filter_data(in_run, [], selected_platforms, selected_statuses, search)
+matching = sort_data(matching, sort_order)
 filtered = filter_data(matching, selected_types, [], [], "")
 summaries = matching[matching["tipus"] == SUMMARY_TYPE]
 raw = matching[matching["tipus"] == RAW_TYPE]
@@ -292,7 +296,7 @@ with st.expander(
         st.info("Nincs a szűrésnek megfelelő nyers találat.")
     else:
         st.dataframe(
-            raw.drop(columns=["id", "tipus", *BUSINESS_COLUMNS, "versenytars"]),
+            raw.drop(columns=["id", "first_seen", "tipus", *BUSINESS_COLUMNS, "versenytars"]),
             hide_index=True,
             column_config={
                 "problema": st.column_config.TextColumn("Poszt címe", width="large"),

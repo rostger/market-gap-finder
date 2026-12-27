@@ -90,6 +90,25 @@ RETURNING id
 """
 
 
+# A kézi üzleti elemzés és az AI-pontozás külön sor az analyses táblában,
+# ezért mindkettőből külön a legfrissebbet vesszük. A sorrend a fontosságot követi.
+GAPS_QUERY = """
+SELECT g.id, g.problema, COALESCE(NULLIF(g.leiras, ''), g.full_text) AS leiras, g.tipus,
+       g.platform, g.forras, COALESCE(g.published_at, '') AS datum, g.link, g.statusz,
+       b.celcsoport, b.kezdotoke, b.otlet, b.tanulsag, b.alap,
+       s.iparag, s.lehetoseg, s.fajdalom, s.versenytars, s.idezet,
+       (SELECT MIN(r.started_at) FROM sightings x JOIN runs r ON r.id = x.run_id
+        WHERE x.gap_id = g.id) AS first_seen
+FROM gaps g
+LEFT JOIN analyses b ON b.id = (
+    SELECT MAX(id) FROM analyses WHERE gap_id = g.id AND otlet IS NOT NULL)
+LEFT JOIN analyses s ON s.id = (
+    SELECT MAX(id) FROM analyses WHERE gap_id = g.id AND lehetoseg IS NOT NULL)
+ORDER BY s.fajdalom DESC NULLS LAST, g.tipus = 'összefoglalt probléma' DESC, b.id IS NULL,
+         (SELECT MAX(comments) FROM sightings WHERE gap_id = g.id) DESC NULLS LAST, g.id
+"""
+
+
 def utc_iso(timestamp=None):
     """ISO 8601 UTC idő; időbélyeg nélkül a mostani."""
     moment = datetime.now(timezone.utc) if timestamp is None else datetime.fromtimestamp(timestamp, timezone.utc)

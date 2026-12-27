@@ -17,3 +17,6 @@ __pycache__/
 gaps.db
 gaps.db-*
 backups/
+
+# Generált jelentések
+reports/

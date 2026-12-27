@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """last30days kutatási fájlok betöltése a gaps.db adatbázisba, duplikált posztok nélkül.
 
-Paraméter nélkül a legfrissebb fájlt tölti be, és abból a market_gaps.csv-t is frissíti.
-Régebbi fájlok pótlása (csak adatbázisba): python3 parse_gaps.py fájl.md [fájl2.md ...]
+Paraméter nélkül minden még be nem töltött fájlt betölt, a legfrissebbet mindig újra,
+és abból a market_gaps.csv-t is frissíti.
+Megadott fájlok betöltése (csak adatbázisba): python3 parse_gaps.py fájl.md [fájl2.md ...]
 A Markdown csak kivonatot tartalmaz, a hosszabb szöveg a skill JSON-riportjából jön.
 """
 
@@ -42,6 +43,13 @@ def find_latest(folder):
     if not files:
         raise FileNotFoundError(f"Nincs .md fájl a mappában: {folder}")
     return max(files, key=lambda p: p.stat().st_mtime)
+
+
+def find_unloaded(conn, folder, latest):
+    """A legfrissebbnél régebbi, még egyszer sem próbált fájlok, időrendben."""
+    known = {name for (name,) in conn.execute("SELECT source_file FROM runs")}
+    files = [p for p in folder.glob("*.md") if p.is_file() and p != latest and p.name not in known]
+    return sorted(files, key=lambda p: p.stat().st_mtime)
 
 
 def link_key(url):
@@ -210,6 +218,12 @@ def main(args):
         reports = [path for path in paths if path.suffix == ".json"]
         backup()
         with closing(connect()) as conn:
+            if not args:
+                for older in find_unloaded(conn, INPUT_DIR, sources[0]):
+                    try:
+                        load(conn, older)
+                    except ValueError as error:  # régi, hibás fájl ne akassza meg a frisset
+                        print(f"Figyelem: kihagyva: {error}", file=sys.stderr)
             for source in sources:
                 rows = load(conn, source)
             for report in reports:

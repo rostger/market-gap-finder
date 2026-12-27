@@ -5,7 +5,7 @@ Finds real user pain points and potential business opportunities in recent onlin
 ## How it works
 
 1. **Research:** the `last30days` skill, run from Claude Code, collects recent discussions from sources such as Reddit, Hacker News and GitHub, and saves them as Markdown in `~/Documents/Last30Days/`.
-2. **Extract:** `parse_gaps.py` reads the most recently modified research file and stores the findings in a local SQLite database, `gaps.db`, without duplicate posts. It also writes that latest run to `market_gaps.csv`.
+2. **Extract:** `parse_gaps.py` reads the research files that have not been loaded yet, plus the newest one, and stores the findings in a local SQLite database, `gaps.db`, without duplicate posts. It also writes the newest run to `market_gaps.csv`.
 3. **Validate:** promising gaps become short, testable experiments, such as `szamlaszinkron-teszt.md`.
 
 ## Tech stack
@@ -34,10 +34,10 @@ Then extract the findings:
 python3 parse_gaps.py
 ```
 
-Each run adds to `gaps.db` and overwrites `market_gaps.csv`. Loading the same file again updates its run instead of duplicating it. To add older research files to the database only:
+Each run adds to `gaps.db` and overwrites `market_gaps.csv`. Loading the same file again updates its run instead of duplicating it. To load specific files into the database only:
 
 ```bash
-python3 parse_gaps.py path/to/older-file.md
+python3 parse_gaps.py path/to/file.md
 ```
 
 The Markdown files hold only short excerpts. After each load, `parse_gaps.py` therefore also copies the longer post text from the skill's `~/.config/last30days/last-report.json` into `gaps.full_text`. The skill overwrites that report on every research run, so run `parse_gaps.py` before starting the next one. This text can still be cut off (Reddit posts at about 500 characters) and can include comments.
@@ -56,7 +56,18 @@ To browse everything in `gaps.db`, with filters by research run, finding type, p
 streamlit run app.py
 ```
 
-Each card has a status (`új`, `vizsgálom`, `elvetve`) that is saved in `gaps.db`. The "Adatok frissítése" button runs `parse_gaps.py` on the latest local research file; it starts no research and makes no AI calls.
+- **Status:** mark each card as `új` (new), `vizsgálom` (investigating) or `elvetve` (rejected). It is saved in `gaps.db`, survives reloads and can be filtered in the sidebar.
+- **Sorting:** newest first, highest pain score first, or by status.
+- **"Adatok frissítése" button:** runs `parse_gaps.py` on the new local research files. It starts no research and makes no AI calls.
+
+To create the weekly summary (new findings, top 3 problems, items under investigation), without AI calls:
+
+```bash
+python3 weekly_report.py              # writes reports/latest_report.md and prints it
+python3 weekly_report.py --telegram   # also sends it to Telegram
+```
+
+The report covers the last 7 days, or the latest run if nothing new came in. Sending needs the `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` environment variables; without them the report is only saved and printed. Keep both outside the repository.
 
 To import the existing CSV files, including the manual analyses (safe to repeat):
 
@@ -76,6 +87,7 @@ Some sources need an API key; the skill stores keys outside this repository, in 
 | `gaps_db.py` | Database schema, daily backup and deduplicated saving. |
 | `score_gaps.py` | Assigns industry, opportunity type and a 1–5 pain score with Claude, and saves them to `gaps.db`. |
 | `app.py` | Streamlit dashboard for `gaps.db`: key figures, industry and opportunity charts, finding cards and CSV download. |
+| `weekly_report.py` | Weekly Markdown summary from `gaps.db`, with optional Telegram delivery. |
 | `import_csv.py` | Repeatable import of `market_gaps.csv` and `uzleti_elemzes.csv`. |
 | `market_gaps.csv` | Sample output with 26 Reddit findings on small business admin and AI automation. |
 | `szamlaszinkron-teszt.md` | One-page, two-week market test (in Hungarian) for an invoice-to-project-sheet sync aimed at small Hungarian companies. |
