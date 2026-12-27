@@ -62,3 +62,7 @@ Raw findings are leads, not validated market gaps. Check the source before actin
 ## Credits
 
 Research is powered by **[mvanhorn/last30days-skill](https://github.com/mvanhorn/last30days-skill)**. The copy in `.claude/skills/last30days/` is © 2026 Matt Van Horn, released under the [MIT License](https://github.com/mvanhorn/last30days-skill/blob/main/LICENSE). The exact version is pinned in `skills-lock.json`.
+
+## License
+
+The project's own code (`parse_gaps.py`) is released under the [MIT License](LICENSE). The bundled skill is covered by [its own MIT License](.claude/skills/last30days/LICENSE). The market test document and research data are not covered by either license.
