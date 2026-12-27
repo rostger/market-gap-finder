@@ -50,14 +50,28 @@ python3 score_gaps.py --dry-run     # show what would be sent
 python3 score_gaps.py --limit 10    # score up to 10 findings
 ```
 
+To search live discussions directly, without an API key or AI cost:
+
+```bash
+python3 fetch_gaps.py "invoice automation"
+python3 fetch_gaps.py "ecommerce returns" --mode hianyossag --days 365 --limit 40
+python3 fetch_gaps.py "bookkeeping" --subreddit smallbusiness
+```
+
+- **Modes:** `res` (default) looks for new market gaps, `hianyossag` for shortcomings in your own industry or company.
+- **Sources:** the public Hacker News search and Reddit's public JSON search. Reddit often refuses such requests (403 or 429); the script then reports it and still saves the Hacker News results.
+- **Pre-filter:** findings get a 0–100 "promising" score from pain keywords and activity (points, comments). It is a rough sorting aid, not a validated pain score.
+- `--limit` applies per source (default 25), `--days` is the time range (default 90). English topics find the most.
+
 To browse everything in `gaps.db`, with filters by research run, finding type, platform and your own status:
 
 ```bash
 streamlit run app.py
 ```
 
+- **"Új kutatás indítása":** runs `fetch_gaps.py` from the sidebar, then selects the new run and shows its most promising posts.
 - **Status:** mark each card as `új` (new), `vizsgálom` (investigating) or `elvetve` (rejected). It is saved in `gaps.db`, survives reloads and can be filtered in the sidebar.
-- **Sorting:** newest first, highest pain score first, or by status.
+- **Sorting:** newest first, most promising, highest pain score first, or by status.
 - **"Adatok frissítése" button:** runs `parse_gaps.py` on the new local research files. It starts no research and makes no AI calls.
 
 To create the weekly summary (new findings, top 3 problems, items under investigation), without AI calls:
@@ -85,8 +99,9 @@ Some sources need an API key; the skill stores keys outside this repository, in 
 |---|---|
 | `parse_gaps.py` | Parses research files, saves them to `gaps.db`, and reports missing, empty or unreadable input with clear error messages. |
 | `gaps_db.py` | Database schema, daily backup and deduplicated saving. |
+| `fetch_gaps.py` | Live search in Hacker News and Reddit without a key or AI, saved to `gaps.db` as a new run. |
 | `score_gaps.py` | Assigns industry, opportunity type and a 1–5 pain score with Claude, and saves them to `gaps.db`. |
-| `app.py` | Streamlit dashboard for `gaps.db`: key figures, industry and opportunity charts, finding cards and CSV download. |
+| `app.py` | Streamlit dashboard for `gaps.db`: key figures, live research, charts, finding cards and CSV download. |
 | `weekly_report.py` | Weekly Markdown summary from `gaps.db`, with optional Telegram delivery. |
 | `import_csv.py` | Repeatable import of `market_gaps.csv` and `uzleti_elemzes.csv`. |
 | `market_gaps.csv` | Sample output with 26 Reddit findings on small business admin and AI automation. |

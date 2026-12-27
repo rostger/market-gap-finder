@@ -36,7 +36,7 @@ def import_gaps(conn):
     if not new:
         return 0
     started_at = utc_iso(OUTPUT_FILE.stat().st_mtime)
-    return store_run(conn, "CSV-import", OUTPUT_FILE.name, started_at, new)
+    return store_run(conn, "CSV-import", OUTPUT_FILE.name, started_at, new)[1]
 
 
 def import_analyses(conn):
