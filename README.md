@@ -81,10 +81,10 @@ To browse everything in `gaps.db`, with filters by research run, finding type, p
 streamlit run app.py
 ```
 
-- **"Új kutatás indítása":** runs `fetch_gaps.py` from the sidebar, then selects the new run and shows its most promising posts.
-- **Status:** mark each card as `új` (new), `vizsgálom` (investigating) or `elvetve` (rejected). It is saved in `gaps.db`, survives reloads and can be filtered in the sidebar.
+- **"Új kutatás indítása":** runs `fetch_gaps.py` from the sidebar, then selects the new run and shows its most promising posts. Needs Google sign-in and counts towards a daily quota, see [below](#google-sign-in-and-search-quota).
+- **Status:** mark each card as `új` (new), `vizsgálom` (investigating) or `elvetve` (rejected). It is saved in the database, survives reloads and can be filtered in the sidebar. Changing it needs the same sign-in as a new search.
 - **Sorting:** newest first, most promising, highest pain score first, or by status.
-- **"Adatok frissítése" button:** runs `parse_gaps.py` on the new local research files. It starts no research and makes no AI calls.
+- **"Adatok frissítése" button:** runs `parse_gaps.py` on the new local research files. It starts no research and makes no AI calls. It also needs sign-in.
 
 To create the weekly summary (new findings, top 3 problems, items under investigation), without AI calls:
 
@@ -105,6 +105,25 @@ The first change each day saves a copy of the database in `backups/`. Neither th
 
 Some sources need an API key; the skill stores keys outside this repository, in `~/.config/last30days/.env`.
 
+### Google sign-in and search quota
+
+Everyone can view the dashboard. Starting a search, changing a status and refreshing the data need a Google account. Without a complete `[auth]` section, the dashboard is read-only, also on your own machine.
+
+1. In the [Google Cloud Console](https://console.cloud.google.com/auth/clients), set up the consent screen and create an OAuth client of type **Web application**. While the consent screen is in testing mode, only the listed test users can sign in.
+2. Add the authorized redirect URI `http://localhost:8501/oauth2callback`, and later the one of the deployed app.
+3. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and fill in `cookie_secret`, `client_id` and `client_secret`. The file is not tracked in git.
+
+Optional settings, as environment variables or top-level secrets:
+
+- `DAILY_SEARCH_LIMIT`: searches per user and UTC day (default `3`, `0` turns searching off). A search counts when it starts, even if it finds nothing.
+- `ALLOWED_SEARCH_EMAILS`: comma-separated addresses that may search and edit. If empty, any signed-in Google user can, so set it for a public app.
+
+### Deploy to Streamlit Community Cloud
+
+1. Push the branch to GitHub, then create an app on [share.streamlit.io](https://share.streamlit.io) with `app.py` as the main file. Choose Python 3.12 under **Advanced settings**.
+2. Paste the contents of your `secrets.toml` into the **Secrets** field. Set `DATABASE_URL` there (the local `gaps.db` is not deployed), and change `redirect_uri` to `https://<your-app>.streamlit.app/oauth2callback`.
+3. Add the same redirect URI to the Google OAuth client.
+
 ### Daily run on GitHub Actions
 
 `.github/workflows/daily-research.yml` runs `fetch_gaps.py` and `score_gaps.py` every day at 05:00 UTC, or on demand from the Actions tab, and writes to the PostgreSQL database. Set these under Settings → Secrets and variables → Actions:
@@ -119,11 +138,12 @@ With `CI=true`, the scripts stop with an error if `DATABASE_URL` is missing, ins
 | File | Description |
 |---|---|
 | `parse_gaps.py` | Parses research files, saves them to `gaps.db`, and reports missing, empty or unreadable input with clear error messages. |
-| `gaps_db.py` | Database schema for SQLite and PostgreSQL, daily SQLite backup, deduplicated saving and the daily search quota. |
+| `gaps_db.py` | Database schema for SQLite and PostgreSQL, daily SQLite backup, deduplicated saving, the daily search quota and the email allowlist. |
 | `fetch_gaps.py` | Live search in Hacker News and Reddit without a key or AI, saved to `gaps.db` as a new run. |
 | `score_gaps.py` | Assigns industry, opportunity type and a 1–5 pain score with the chosen AI provider, and saves them to the database. |
 | `migrate_sqlite_to_pg.py` | Repeatable copy of `gaps.db` to the PostgreSQL database in `DATABASE_URL`. |
 | `app.py` | Streamlit dashboard for `gaps.db`: key figures, live research, charts, finding cards and CSV download. |
+| `.streamlit/secrets.toml.example` | Template for the Google sign-in, quota and database settings. |
 | `weekly_report.py` | Weekly Markdown summary from `gaps.db`, with optional Telegram delivery. |
 | `import_csv.py` | Repeatable import of `market_gaps.csv` and `uzleti_elemzes.csv`. |
 | `market_gaps.csv` | Sample output with 26 Reddit findings on small business admin and AI automation. |
