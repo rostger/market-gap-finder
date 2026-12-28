@@ -31,6 +31,8 @@ PERIODS = {"30 nap": 30, "90 nap": 90, "1 év": 365}
 HIDDEN_COLUMNS = ["id", "first_seen", "full_text"]
 RAW_CARDS = 10
 CHART_COLOR = "#257de0"
+# Kezdő perjel nélkül: a Streamlit Cloud az appot a /~/+/ útvonalon futtatja, a /app/static/ ott nem az appé.
+PRIVACY_URL = "app/static/privacy.html"
 AUTH_KEYS = ["redirect_uri", "cookie_secret", "client_id", "client_secret", "server_metadata_url"]
 
 
@@ -485,6 +487,8 @@ writable = can_write()
 with st.sidebar:
     show_research()
     show_refresh(writable)
+    filters = st.container()  # a szűrők helye, hogy a link adatbázis nélkül is az oldalsáv végén legyen
+    st.caption(f"[Privacy Policy]({PRIVACY_URL})")
 if st.session_state.pop("status_error", None):
     st.error("A státusz mentése nem sikerült. A részletek a szerver naplójában vannak.")
 
@@ -500,7 +504,7 @@ summarized.metric("Összefoglalt problémák", int((df["tipus"] == SUMMARY_TYPE)
 run_count.metric("Kutatások (futások)", len(runs))
 updated.metric("Legutóbbi frissítés", local_time(runs["started_at"].max())[:10] if len(runs) else "–")
 
-with st.sidebar:
+with filters:
     st.header("Szűrők")
     run_labels = {
         run["id"]: f"{local_time(run['started_at'])} · {run['topic']} ({run['talalat']} találat)"

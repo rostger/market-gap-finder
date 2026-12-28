@@ -1,0 +1,3 @@
+[server]
+# A static/ mappa kiszolgálása az /app/static/ útvonalon (Privacy Policy).
+enableStaticServing = true
