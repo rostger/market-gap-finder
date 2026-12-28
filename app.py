@@ -12,7 +12,7 @@ import pandas as pd
 import streamlit as st
 
 from fetch_gaps import MODES, prefilter, research
-from gaps_db import DB_FILE, GAPS_QUERY, STATUSES, backup, connect, store_status
+from gaps_db import DB_FILE, GAPS_QUERY, STATUSES, backup, connect, database_url, store_status
 from parse_gaps import clean
 
 BUSINESS_COLUMNS = ["celcsoport", "kezdotoke", "otlet", "tanulsag", "alap"]
@@ -35,8 +35,8 @@ WHERE r.status = 'ok' GROUP BY r.id ORDER BY r.started_at DESC, r.id DESC
 
 def load_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Találatok, futások és előfordulások; hiba esetén üzenetet mutat és leáll."""
-    # Ellenőrzés nélkül a connect() üres adatbázist hozna létre.
-    if not DB_FILE.exists():
+    # Ellenőrzés nélkül a connect() üres helyi adatbázist hozna létre. Postgreshez nem kell fájl.
+    if not database_url() and not DB_FILE.exists():
         st.error("Nincs `gaps.db`. Indíts egy új kutatást, vagy futtasd: `python3 parse_gaps.py`")
         st.stop()
     try:
@@ -45,7 +45,7 @@ def load_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
             runs = pd.read_sql_query(RUNS_QUERY, conn)
             sightings = pd.read_sql_query("SELECT run_id, gap_id FROM sightings", conn)
     except (sqlite3.Error, pd.errors.DatabaseError) as error:
-        st.error(f"A `gaps.db` nem olvasható: {error}")
+        st.error(f"Az adatbázis nem olvasható: {error}")
         st.stop()
     numbers = ["fajdalom", "upvote", "hozzaszolas"]
     gaps[numbers] = gaps[numbers].apply(pd.to_numeric).astype("Int64")
@@ -314,7 +314,7 @@ if status_error := st.session_state.pop("status_error", None):
 
 df, runs, sightings = load_data()
 if df.empty:
-    st.info("A `gaps.db` még nem tartalmaz találatot. Futtasd előbb: `python3 parse_gaps.py`")
+    st.info("Az adatbázis még nem tartalmaz találatot. Futtasd előbb: `python3 parse_gaps.py`")
     st.stop()
 
 # A mutatók a teljes adatbázisra vonatkoznak, a szűrők csak a lenti listákra.

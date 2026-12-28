@@ -1,0 +1,86 @@
+name: Napi kutatás és pontozás
+
+on:
+  schedule:
+    - cron: "0 5 * * *" # UTC: télen 6:00, nyáron 7:00 magyar idő szerint
+  workflow_dispatch:
+    inputs:
+      score_limit:
+        description: Legfeljebb ennyi találat pontozása
+        type: number
+        default: 10
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-research
+  cancel-in-progress: false
+
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      # A nem titkos értékek Variable-ként is megadhatók; Secretként a GitHub kitakarja őket a logból.
+      AI_PROVIDER: ${{ vars.AI_PROVIDER || secrets.AI_PROVIDER || 'gemini' }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_MODEL: ${{ vars.GEMINI_MODEL || secrets.GEMINI_MODEL }}
+      GEMINI_FALLBACK_MODELS: ${{ vars.GEMINI_FALLBACK_MODELS || secrets.GEMINI_FALLBACK_MODELS }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL || secrets.OPENROUTER_MODEL }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      GROQ_MODEL: ${{ vars.GROQ_MODEL || secrets.GROQ_MODEL }}
+      RESEARCH_QUERY: ${{ vars.RESEARCH_QUERY || 'invoice automation' }}
+      SCORE_LIMIT: ${{ inputs.score_limit || 10 }}
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Beállítások ellenőrzése
+        shell: bash
+        run: |
+          # Kapcsolati hiba üzenetében se látszódjon a felhasználó, a jelszó és a szerver.
+          if [[ "$DATABASE_URL" =~ ^[a-z]+://([^:@/]+):([^@/]+)@([^/:?]+) ]]; then
+            for value in "${BASH_REMATCH[@]:1}"; do echo "::add-mask::$value"; done
+          fi
+
+          problems=0
+          fail() { echo "::error::$1"; problems=1; }
+
+          if [[ -z "$DATABASE_URL" ]]; then
+            fail "Hiányzó secret: DATABASE_URL"
+          elif [[ ! "$DATABASE_URL" =~ ^postgres(ql)?:// ]]; then
+            fail "A DATABASE_URL nem postgres:// vagy postgresql:// címmel kezdődik"
+          fi
+
+          prefix="$(tr '[:lower:]' '[:upper:]' <<< "$AI_PROVIDER")"
+          case "$prefix" in
+            GEMINI | OPENROUTER | GROQ)
+              for name in "${prefix}_API_KEY" "${prefix}_MODEL"; do
+                [[ -n "${!name}" ]] || fail "A választott AI-szolgáltatóhoz hiányzik: $name"
+              done
+              ;;
+            *) fail "Az AI_PROVIDER értéke gemini, openrouter vagy groq lehet" ;;
+          esac
+          exit "$problems"
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Függőségek telepítése
+        run: pip install -r requirements.txt
+
+      - name: Kutatás
+        id: fetch
+        run: python fetch_gaps.py "$RESEARCH_QUERY" --mode res --days 30 --limit 25
+
+      # Forráshiba után is lefut, mert korábbról maradhatott pontozatlan találat.
+      - name: Pontozás
+        if: ${{ !cancelled() && steps.fetch.outcome != 'skipped' }}
+        run: python score_gaps.py --limit "$SCORE_LIMIT"
