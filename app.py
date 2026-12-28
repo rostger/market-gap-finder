@@ -5,14 +5,20 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
+from collections.abc import Mapping
 from contextlib import closing
 from datetime import datetime
+from importlib.util import find_spec
 
 import pandas as pd
 import streamlit as st
 
 from fetch_gaps import MODES, prefilter, research
-from gaps_db import DB_FILE, GAPS_QUERY, STATUSES, backup, connect, database_url, store_status
+from gaps_db import (
+    DB_FILE, GAPS_QUERY, MAX_QUERY_LENGTH, STATUSES, backup, clean_query, connect, daily_search_limit,
+    database_url, normalize_email, search_allowed, searches_used, store_status, use_search_quota, utc_iso,
+)
 from parse_gaps import clean
 
 BUSINESS_COLUMNS = ["celcsoport", "kezdotoke", "otlet", "tanulsag", "alap"]
@@ -24,6 +30,7 @@ PERIODS = {"30 nap": 30, "90 nap": 90, "1 év": 365}
 HIDDEN_COLUMNS = ["id", "first_seen", "full_text"]
 RAW_CARDS = 10
 CHART_COLOR = "#257de0"
+AUTH_KEYS = ["redirect_uri", "cookie_secret", "client_id", "client_secret", "server_metadata_url"]
 
 
 RUNS_QUERY = """
@@ -33,11 +40,16 @@ WHERE r.status = 'ok' GROUP BY r.id ORDER BY r.started_at DESC, r.id DESC
 """
 
 
+def log_error(action: str, error: Exception) -> None:
+    """A részletek csak a szerver naplójába kerülnek, mert az adatbázis címe is köztük lehet."""
+    print(f"{action}: {error}", file=sys.stderr)
+
+
 def load_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Találatok, futások és előfordulások; hiba esetén üzenetet mutat és leáll."""
     # Ellenőrzés nélkül a connect() üres helyi adatbázist hozna létre. Postgreshez nem kell fájl.
     if not database_url() and not DB_FILE.exists():
-        st.error("Nincs `gaps.db`. Indíts egy új kutatást, vagy futtasd: `python3 parse_gaps.py`")
+        st.error("Nincs adatbázis. Állítsd be a `DATABASE_URL` értékét, vagy futtasd: `python3 parse_gaps.py`")
         st.stop()
     try:
         with closing(connect()) as conn:
@@ -45,7 +57,8 @@ def load_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
             runs = pd.read_sql_query(RUNS_QUERY, conn)
             sightings = pd.read_sql_query("SELECT run_id, gap_id FROM sightings", conn)
     except (sqlite3.Error, pd.errors.DatabaseError) as error:
-        st.error(f"Az adatbázis nem olvasható: {error}")
+        log_error("Az adatbázis nem olvasható", error)
+        st.error("Az adatbázis most nem olvasható. Próbáld újra később; a részletek a szerver naplójában vannak.")
         st.stop()
     numbers = ["fajdalom", "upvote", "hozzaszolas"]
     gaps[numbers] = gaps[numbers].apply(pd.to_numeric).astype("Int64")
@@ -65,6 +78,8 @@ def load_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
 
 def refresh_data() -> None:
     """Az új helyi kutatási fájlok betöltése; AI-hívás nincs benne."""
+    if not can_write():
+        return
     script = DB_FILE.with_name("parse_gaps.py")
     try:
         result = subprocess.run(
@@ -77,41 +92,178 @@ def refresh_data() -> None:
     st.session_state["refresh_result"] = (success, output)
 
 
+def auth_configured() -> bool:
+    """Teljes-e az [auth] szekció; secrets.toml nélkül sem dob hibát."""
+    try:
+        auth = st.secrets["auth"]
+    except (KeyError, FileNotFoundError):
+        return False
+    complete = isinstance(auth, Mapping) and all(str(auth.get(key, "")).strip() for key in AUTH_KEYS)
+    return complete and find_spec("authlib") is not None
+
+
+def signed_in_email() -> str:
+    """A belépett felhasználó normalizált címe; üres, ha nincs belépve.
+
+    Mindig az st.user aktuális értékéből, cache nélkül, hogy ne keveredjenek a felhasználók.
+    """
+    if not auth_configured() or not st.user.get("is_logged_in", False):
+        return ""
+    if st.user.get("email_verified") is False:
+        return ""
+    return normalize_email(str(st.user.get("email") or ""))
+
+
+def can_write() -> bool:
+    """Kereshet és módosíthat-e a mostani felhasználó."""
+    return search_allowed(signed_in_email())
+
+
+def remaining_searches(email: str, refresh: bool) -> int | None:
+    """A mai maradék keret, vagy None, ha nem olvasható.
+
+    A felhasznált darabszám a munkamenetben marad, hogy ne kelljen minden kattintásnál
+    lekérdezni. Ez csak kijelzés: induláskor a use_search_quota() az adatbázisban dönt.
+    """
+    key = (email, utc_iso()[:10])
+    known = st.session_state.get("quota_used")
+    if refresh or known is None or known[0] != key:
+        used = 0
+        if database_url() or DB_FILE.exists():
+            try:
+                with closing(connect()) as conn:
+                    used = searches_used(conn, email)
+            except sqlite3.Error as error:
+                log_error("A keresési keret nem olvasható", error)
+                return None
+        known = st.session_state["quota_used"] = (key, used)
+    return max(0, daily_search_limit() - known[1])
+
+
+def show_account(refresh_quota: bool) -> bool:
+    """Belépés, fiók és napi keret; True, ha a felhasználó most indíthat keresést."""
+    if not auth_configured():
+        st.info("A Google-belépés még nincs konfigurálva, ezért új keresés nem indítható.")
+        return False
+    if not st.user.get("is_logged_in", False):
+        st.caption("Új keresés indításához jelentkezz be. A dashboard belépés nélkül is böngészhető.")
+        st.button("Bejelentkezés Google-fiókkal", icon=":material/login:", width="stretch", on_click=st.login)
+        return False
+
+    email, name = signed_in_email(), str(st.user.get("name") or "")
+    if name:
+        st.markdown(f"**{escape_markdown(name)}**")
+    st.caption(escape_markdown(email) or "A fiókhoz nem tartozik megerősített e-mail-cím.")
+    allowed = False
+    if not search_allowed(email):
+        st.warning("Ezzel a fiókkal nem indítható új keresés. A dashboard ettől még böngészhető.")
+    elif (remaining := remaining_searches(email, refresh_quota)) is None:
+        st.warning("A napi keresési keret most nem olvasható. Próbáld újra később.")
+    else:
+        st.markdown(f"**{remaining} / {daily_search_limit()}** keresés maradt ma")
+        allowed = remaining > 0
+        if not allowed:
+            st.caption("A keret UTC szerint éjfélkor újraindul.")
+    st.button("Kijelentkezés", icon=":material/logout:", width="stretch", on_click=st.logout)
+    return allowed
+
+
+def start_search() -> None:
+    """A keresés gombjának callbackje: zárol, majd az adatbázisban lefoglalja a keretet.
+
+    Amíg a `search_job` eredménye meg nem jelent, a további kattintás hatástalan. Újabb kattintáskor
+    a Streamlit párhuzamos futást indít, a régit pedig a következő st-műveleténél állítja le. Ezért
+    a job saját zárat kap, és a zárolás után már csak magát a szótárat módosítjuk.
+    """
+    if "search_job" in st.session_state:
+        return
+    email = signed_in_email()
+    query, mode, period = (st.session_state[f"research_{name}"] for name in ("query", "mode", "period"))
+    job = {"lock": threading.Lock(), "status": "checking", "run_id": None, "messages": []}
+    with job["lock"]:
+        st.session_state["search_job"] = job
+        if not search_allowed(email):
+            job.update(status="done", messages=[("warning", "Új kereséshez jogosult Google-fiókkal jelentkezz be.")])
+            return
+        try:
+            query = clean_query(query)
+            backup()
+            with closing(connect()) as conn:
+                granted = use_search_quota(conn, email, query)
+        except ValueError as error:
+            job.update(status="done", messages=[("warning", f"A keresés nem indult el: {error}.")])
+        except (OSError, sqlite3.Error) as error:
+            log_error("A keresési keret nem ellenőrizhető", error)
+            job.update(status="done", messages=[
+                ("error", "A keresés nem indult el, mert a napi keret most nem ellenőrizhető.")])
+        else:
+            if granted:
+                job.update(status="queued", query=query, mode=mode, days=PERIODS[period])
+            else:
+                job.update(status="done", messages=[
+                    ("warning", "A mai keresési kereted elfogyott. UTC szerint éjfélkor újraindul.")])
+
+
+def run_search(job: dict) -> None:
+    """A lefoglalt keresés futtatása, vagy a már futó megvárása; az eredmény a job szótárba kerül."""
+    with st.spinner("Keresés a Hacker Newsban és a Redditen…"), job["lock"]:
+        if job["status"] == "done":  # közben egy párhuzamos futás elvégezte
+            return
+        if job["status"] != "queued":  # a zár szabad, de nincs eredmény: váratlan hiba történt
+            job.update(status="done", messages=[("error", "A keresés megszakadt. Próbáld újra.")])
+            return
+        job["status"] = "running"
+        try:
+            result = research(job["query"], job["mode"], days=job["days"])
+        except ValueError as error:
+            messages = [("warning", f"A keresés nem indult el: {error}.")]
+        except (OSError, sqlite3.Error) as error:
+            log_error("A keresés eredménye nem menthető", error)
+            messages = [("error", "A keresés eredménye nem menthető. A részletek a szerver naplójában vannak.")]
+        else:
+            if result.run_id is None:
+                messages = [("info", "Nincs találat. Próbálj általánosabb témát vagy hosszabb időtávot.")]
+            else:
+                job["run_id"] = result.run_id
+                messages = [("success", f"{result.new} új egyedi találat érkezett (összesen {result.found}).")]
+            messages += [("warning", f"Forráshiba – {error}") for error in result.errors]
+        job.update(status="done", messages=messages)
+
+
 def show_research() -> None:
     """Új kutatás űrlapja. A szűrők még nem jöttek létre, ezért itt átállíthatók."""
     st.header("Új kutatás indítása")
+    job = st.session_state.get("search_job")
+    pending = job is not None and job["status"] != "done"
+    allowed = show_account(refresh_quota=job is not None)
     with st.form("research"):
-        mode = st.selectbox("Mód", list(MODES), format_func=MODES.get)
-        query = st.text_input("Téma / Iparág", placeholder="pl. invoice automation", max_chars=100,
-                              help="A források főleg angol nyelvűek, ezért angol kifejezéssel van több találat.")
-        period = st.selectbox("Időtáv", list(PERIODS), index=1)
-        submitted = st.form_submit_button("Keresés indítása", type="primary", width="stretch")
-    if not submitted:
+        st.selectbox("Mód", list(MODES), format_func=MODES.get, key="research_mode")
+        st.text_input("Téma / Iparág", placeholder="pl. invoice automation", max_chars=MAX_QUERY_LENGTH,
+                      key="research_query",
+                      help="A források főleg angol nyelvűek, ezért angol kifejezéssel van több találat.")
+        st.selectbox("Időtáv", list(PERIODS), index=1, key="research_period")
+        st.form_submit_button("Keresés indítása", type="primary", width="stretch", key="research_submit",
+                              disabled=pending or not allowed, on_click=start_search)
+    if job is None:
         return
-    try:
-        with st.spinner("Keresés a Hacker Newsban és a Redditen…"):
-            result = research(query, mode, days=PERIODS[period])
-    except ValueError as error:
-        st.warning(f"A keresés nem indult el: {error}.")
-        return
-    except (OSError, sqlite3.Error) as error:
-        st.error(f"A keresés eredménye nem menthető: {error}")
-        return
-    if result.run_id is None:
-        st.info("Nincs találat. Próbálj általánosabb témát vagy hosszabb időtávot.")
-    else:
-        st.success(f"{result.new} új egyedi találat érkezett (összesen {result.found}).")
-        st.session_state.update(run_filter=result.run_id, type_filter=[], platform_filter=[],
+    if pending:
+        run_search(job)
+        st.rerun()  # a gomb újra elérhető lesz, és megjelenik az eredmény
+    for level, text in job["messages"]:
+        getattr(st, level)(text)
+    if job["run_id"] is not None:
+        st.session_state.update(run_filter=job["run_id"], type_filter=[], platform_filter=[],
                                 status_filter=[], sort_order=SORT_PROMISING, search="")
-    for error in result.errors:
-        st.warning(f"Forráshiba – {error}")
+    del st.session_state["search_job"]
 
 
-def show_refresh() -> None:
+def show_refresh(writable: bool) -> None:
     """Frissítőgomb és a legutóbbi frissítés eredménye."""
     # A callback az oldal újrafutása előtt lefut, így az már az új adatokat olvassa.
     st.button("Adatok frissítése", icon=":material/refresh:", width="stretch", on_click=refresh_data,
-              help="A helyi mappa új kutatási fájljait tölti be. Nem indít kutatást és AI-pontozást.")
+              disabled=not writable,
+              help="A helyi mappa új kutatási fájljait tölti be. Nem indít kutatást és AI-pontozást. "
+                   "Jogosult Google-fiókkal használható.")
     if result := st.session_state.pop("refresh_result", None):
         success, output = result
         if success:
@@ -124,12 +276,15 @@ def show_refresh() -> None:
 
 def save_status(gap_id: int) -> None:
     """A kártyán választott státusz mentése."""
+    if not can_write():
+        return
     try:
         backup()
         with closing(connect()) as conn:
             store_status(conn, gap_id, st.session_state[f"status_{gap_id}"])
     except (OSError, sqlite3.Error) as error:
-        st.session_state["status_error"] = str(error)
+        log_error("A státusz mentése nem sikerült", error)
+        st.session_state["status_error"] = True
 
 
 def local_time(timestamp: str) -> str:
@@ -190,7 +345,12 @@ def to_csv(data: pd.DataFrame) -> bytes:
 
 
 def show_activity(data: pd.DataFrame) -> None:
-    """AI nélküli áttekintés: fájdalomjelek és a posztok heti száma."""
+    """AI nélküli áttekintés minden szűrt találatról: fájdalomjelek és a posztok heti száma."""
+    st.header("Fájdalomjelek és aktivitás (minden szűrt találat)")
+    if data.empty:
+        st.info("Nincs a szűrésnek megfelelő találat.")
+        return
+    st.caption(f"{len(data)} találat alapján, AI nélkül. A „Találat típusa” szűrő itt nem számít.")
     signals = data.loc[data["jelek"] != "", "jelek"].str.split(", ").explode().value_counts()
     dates = pd.to_datetime(data["datum"], format="%Y-%m-%d", errors="coerce").dropna()
     left, right = st.columns(2)
@@ -209,7 +369,7 @@ def show_activity(data: pd.DataFrame) -> None:
         right.caption("A találatoknak nincs ismert dátuma.")
     else:
         # A hét hétfővel kezdődik; a kimaradt hetek nullával szerepelnek.
-        weeks = (dates - pd.to_timedelta(dates.dt.weekday, unit="D")).value_counts()
+        weeks = (dates - pd.to_timedelta(dates.dt.day_of_week, unit="D")).value_counts()
         weeks = weeks.reindex(pd.date_range(weeks.index.min(), weeks.index.max(), freq="7D"), fill_value=0)
         right.bar_chart(
             pd.DataFrame({"Hét": weeks.index.strftime("%Y-%m-%d"), "Poszt": weeks.to_numpy()}),
@@ -221,20 +381,18 @@ def show_activity(data: pd.DataFrame) -> None:
 
 
 def show_distribution(data: pd.DataFrame, any_scored: bool) -> None:
-    """Iparág és típus szerinti eloszlás; AI-pontszám nélkül kulcsszavas áttekintés."""
+    """Az AI-pontozott találatok iparág és típus szerinti eloszlása."""
     scored = data[data["lehetoseg"] != ""]
-    st.header("Aktivitás és fájdalomjelek" if scored.empty else "Iparágak és lehetőségek")
+    st.header("Iparágak és lehetőségek")
     if scored.empty:
         if any_scored:
             st.info("A szűrésnek megfelelő találatok között nincs AI-pontozott.")
         else:
             manual = int((data["otlet"] != "").sum())
             st.info(
-                "Még nincs AI-pontozás, ezért kulcsszavas áttekintés látható. "
+                "Még nincs AI-pontozás, ezért csak a lenti, kulcsszavas áttekintés látható. "
                 f"Kézi elemzés a szűrt találatok közül {manual} darabhoz van."
             )
-        if not data.empty:
-            show_activity(data)
         return
     st.caption(f"{len(scored)} pontozott találat a szűrésnek megfelelő {len(data)} közül")
     for area, column, title in zip(st.columns(2), ["iparag", "lehetoseg"], ["Iparág", "Lehetőség típusa"]):
@@ -262,8 +420,8 @@ def show_score(row: dict) -> None:
         st.markdown(f"> „{escape_markdown(' '.join(row['idezet'].split()))}”")
 
 
-def show_card(row: dict) -> None:
-    """Egy találat kártyája."""
+def show_card(row: dict, writable: bool) -> None:
+    """Egy találat kártyája; a státusz csak írási joggal módosítható."""
     with st.container(border=True):
         st.markdown(f"#### {escape_markdown(row['problema'])}")
         details = [row["platform"], row["forras"], row["datum"]]
@@ -291,7 +449,8 @@ def show_card(row: dict) -> None:
         # Mindig az adatbázis értéke látszik, sikertelen mentés után is.
         key = f"status_{row['id']}"
         st.session_state[key] = row["statusz"]
-        st.radio("Státusz", STATUSES, key=key, horizontal=True, on_change=save_status, args=(row["id"],))
+        st.radio("Státusz", STATUSES, key=key, horizontal=True, on_change=save_status, args=(row["id"],),
+                 disabled=not writable)
         st.link_button("Eredeti poszt megnyitása", row["link"])
 
 
@@ -306,11 +465,12 @@ st.html(
 st.title("Market Gap Finder")
 
 # Az adatok betöltése előtt, hogy hiányzó vagy üres adatbázisnál is elérhető legyen.
+writable = can_write()
 with st.sidebar:
     show_research()
-    show_refresh()
-if status_error := st.session_state.pop("status_error", None):
-    st.error(f"A státusz mentése nem sikerült: {status_error}")
+    show_refresh(writable)
+if st.session_state.pop("status_error", None):
+    st.error("A státusz mentése nem sikerült. A részletek a szerver naplójában vannak.")
 
 df, runs, sightings = load_data()
 if df.empty:
@@ -364,6 +524,7 @@ summaries = matching[matching["tipus"] == SUMMARY_TYPE]
 raw = matching[matching["tipus"] == RAW_TYPE]
 
 show_distribution(matching, any_scored=bool((df["lehetoseg"] != "").any()))
+show_activity(matching)
 
 # Az élő kutatás csak nyers találatot ad, ilyenkor az üres összefoglaló szekció kimarad.
 if (not selected_types and not (summaries.empty and len(raw))) or SUMMARY_TYPE in selected_types:
@@ -371,7 +532,7 @@ if (not selected_types and not (summaries.empty and len(raw))) or SUMMARY_TYPE i
     if summaries.empty:
         st.info("Nincs a szűrésnek megfelelő összefoglalt probléma.")
     for card in summaries.to_dict("records"):
-        show_card(card)
+        show_card(card, writable)
 
 if (not selected_types or RAW_TYPE in selected_types) and len(raw):
     st.header("Legígéretesebb nyers találatok")
@@ -384,7 +545,7 @@ if (not selected_types or RAW_TYPE in selected_types) and len(raw):
         "A sorrend kulcsszavak és aktivitás alapján készült, AI nélkül, ezért csak kiindulópont."
     )
     for card in promising.to_dict("records"):
-        show_card(card)
+        show_card(card, writable)
 
 st.download_button(
     f"Szűrt lista letöltése ({len(filtered)} sor, CSV)",

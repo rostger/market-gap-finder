@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import warnings
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
@@ -17,7 +18,9 @@ from pathlib import Path
 DB_FILE = Path(__file__).resolve().parent / "gaps.db"
 ENV_FILE = DB_FILE.with_name(".env")
 POSTGRES_PREFIXES = ("postgres://", "postgresql://")
-DAILY_SEARCH_LIMIT = 5  # keresés felhasználónként és UTC-naponként
+DEFAULT_DAILY_SEARCH_LIMIT = 3  # keresés felhasználónként és UTC-naponként
+MAX_QUERY_LENGTH = 120
+CONNECT_RETRY_PAUSE = 1.0  # másodperc; az alvó Neon-adatbázis ébredésére várunk
 STATUSES = ["új", "vizsgálom", "elvetve"]  # a gaps.statusz megengedett értékei
 
 SCHEMA = """
@@ -152,12 +155,25 @@ def load_env():
 load_env()
 
 
-def database_url():
-    """A Postgres címe, vagy None, ha a helyi SQLite az aktív.
+def setting(name):
+    """Beállítás a környezetből, ennek hiányában a Streamlit secretsből; None, ha egyikben sincs.
 
-    A Streamlit a secrets.toml felső szintű értékeit környezeti változóként is beállítja.
+    A secretset csak futó dashboardban nézi, így a többi scriptnek nem kell a Streamlit.
     """
-    url = os.environ.get("DATABASE_URL", "").strip()
+    if value := os.environ.get(name, "").strip():
+        return value
+    streamlit = sys.modules.get("streamlit")
+    if streamlit is None:
+        return None
+    try:
+        return streamlit.secrets[name]
+    except (KeyError, FileNotFoundError, AttributeError):  # nincs ilyen kulcs vagy secrets.toml
+        return None
+
+
+def database_url():
+    """A Postgres címe, vagy None, ha a helyi SQLite az aktív."""
+    url = str(setting("DATABASE_URL") or "").strip()
     if url.startswith(POSTGRES_PREFIXES):
         return url
     if url:  # az értéket nem írjuk ki, mert jelszó lehet benne
@@ -245,9 +261,15 @@ class PostgresConnection:
                 "a Postgreshez hiányzik a psycopg csomag: pip install -r requirements.txt") from error
         # A pandas az SQLAlchemy nélküli kapcsolatra figyelmeztet, de a lekérdezés működik.
         warnings.filterwarnings("ignore", message="pandas only supports SQLAlchemy", category=UserWarning)
+        # Előkészített utasítások nélkül a Neon kapcsolatmegosztójával (-pooler) is működik.
+        options = {"autocommit": True, "prepare_threshold": None, "connect_timeout": 15}
         with postgres_errors():
-            # Előkészített utasítások nélkül a Neon kapcsolatmegosztójával (-pooler) is működik.
-            self._conn = psycopg.connect(url, autocommit=True, prepare_threshold=None, connect_timeout=15)
+            try:
+                self._conn = psycopg.connect(url, **options)
+            except psycopg.OperationalError:
+                # Az üresjárat miatt leállt Neon az első kapcsolódást megszakíthatja.
+                time.sleep(CONNECT_RETRY_PAUSE)
+                self._conn = psycopg.connect(url, **options)
         self._transactions = []
 
     def cursor(self):
@@ -300,6 +322,8 @@ def connect(target=None):
     """Megnyitja az adatbázist, és létrehozza a hiányzó táblákat és oszlopokat.
 
     Paraméter nélkül a DATABASE_URL dönt. A `target` lehet Postgres-cím vagy SQLite-fájl is.
+    Mindig új kapcsolatot ad, amelyet a hívó zár le. Ne tedd cache-be: a Neon az üresjárati
+    kapcsolatokat megszakítja, és a cache-ben halott kapcsolat maradna.
     """
     target = target or database_url()
     if not target and os.environ.get("CI", "").lower() in ("true", "1"):
@@ -416,15 +440,64 @@ def store_failure(conn, topic, source_file, started_at, error):
         )
 
 
-def use_search_quota(conn, user_email, query_text, daily_limit=DAILY_SEARCH_LIMIT):
+def clean_query(text):
+    """A keresett téma egységes alakban; ValueError, ha üres, túl rövid vagy túl hosszú."""
+    query = " ".join(text.split())
+    if not query:
+        raise ValueError("adj meg egy témát")
+    if not 2 <= len(query) <= MAX_QUERY_LENGTH:
+        raise ValueError(f"a téma 2–{MAX_QUERY_LENGTH} karakter hosszú legyen")
+    return query
+
+
+def normalize_email(email):
+    return email.strip().lower()
+
+
+def daily_search_limit():
+    """A DAILY_SEARCH_LIMIT értéke; hiányzó vagy hibás értéknél az alapértelmezés. A 0 letiltja a keresést."""
+    value = setting("DAILY_SEARCH_LIMIT")
+    if value is None:
+        return DEFAULT_DAILY_SEARCH_LIMIT
+    try:
+        limit = int(str(value))
+        if limit >= 0:
+            return limit
+    except ValueError:
+        pass
+    print(f"Figyelem: a DAILY_SEARCH_LIMIT nem nemnegatív egész szám, ezért {DEFAULT_DAILY_SEARCH_LIMIT} "
+          "az érvényes.", file=sys.stderr)
+    return DEFAULT_DAILY_SEARCH_LIMIT
+
+
+def search_allowed(email):
+    """Kereshet-e a cím az ALLOWED_SEARCH_EMAILS szerint; üres listánál minden belépett felhasználó."""
+    value = setting("ALLOWED_SEARCH_EMAILS") or ""
+    items = value.split(",") if isinstance(value, str) else value  # a TOML-ban lista is lehet
+    allowed = {normalize_email(str(item)) for item in items} - {""}
+    email = normalize_email(email)
+    return bool(email) and (not allowed or email in allowed)
+
+
+def searches_used(conn, user_email):
+    """A felhasználó mai (UTC) kereséseinek száma."""
+    return conn.execute(
+        "SELECT COUNT(*) FROM search_usage WHERE user_email = ? AND query_date = ?",
+        (normalize_email(user_email), utc_iso()[:10]),
+    ).fetchone()[0]
+
+
+def use_search_quota(conn, user_email, query_text, daily_limit=None):
     """Naplózza a keresést, ha a felhasználó napi kerete engedi.
 
     True: a keresés indulhat, és már bele is számít a keretbe. False: a keret elfogyott,
-    ilyenkor nem készül bejegyzés. A nap UTC szerint vált.
+    ilyenkor nem készül bejegyzés. A nap UTC szerint vált. Limit nélkül a beállított érvényes.
     """
-    email, now = user_email.strip().lower(), utc_iso()
+    email, query, now = normalize_email(user_email), clean_query(query_text), utc_iso()
     if not email:
         raise ValueError("a kvótához e-mail-cím kell")
+    if daily_limit is None:
+        daily_limit = daily_search_limit()
     with conn:
         if isinstance(conn, PostgresConnection):
             # Két egyidejű kérés se léphesse túl a keretet; SQLite-ban egyszerre csak egy író lehet.
@@ -433,5 +506,5 @@ def use_search_quota(conn, user_email, query_text, daily_limit=DAILY_SEARCH_LIMI
             """INSERT INTO search_usage (user_email, query_text, query_date, created_at)
                SELECT ?, ?, ?, ?
                WHERE (SELECT COUNT(*) FROM search_usage WHERE user_email = ? AND query_date = ?) < ?""",
-            (email, query_text, now[:10], now, email, now[:10], daily_limit),
+            (email, query, now[:10], now, email, now[:10], daily_limit),
         ).rowcount == 1

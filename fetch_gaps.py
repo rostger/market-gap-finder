@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.client import HTTPException
 
-from gaps_db import backup, connect, store_failure, store_full_texts, store_run, utc_iso
+from gaps_db import backup, clean_query, connect, store_failure, store_full_texts, store_run, utc_iso
 from parse_gaps import link_key, strip_usernames
 
 USER_AGENT = "python:forum-research-script:v1.0"
@@ -197,10 +197,8 @@ def collect(search, name, query, terms, since, limit, subreddit, pause=0.0):
 
 def research(query, mode="res", limit=25, subreddit=None, days=90):
     """Keresés mindkét forrásban, és mentés új futásként. `limit`: találat forrásonként."""
-    query = " ".join(query.split())
+    query = clean_query(query)
     subreddit = (subreddit or "").strip().removeprefix("/").removeprefix("r/") or None
-    if not 2 <= len(query) <= 100:
-        raise ValueError("a téma 2–100 karakter hosszú legyen")
     if mode not in MODES:
         raise ValueError(f"ismeretlen mód: {mode}")
     if not 1 <= limit <= 100 or not 1 <= days <= 365:
