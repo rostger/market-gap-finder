@@ -211,6 +211,18 @@ def postgres_errors():
         raise sqlite3.DatabaseError(str(error).strip()) from error
 
 
+def safe_error(error):
+    """Naplózható hibaszöveg. A psycopg üzenetében hoszt, felhasználó vagy a teljes cím is lehet,
+    ezért Postgres-hibánál csak a hibatípusok szerepelnek."""
+    chain, current = [], error
+    while current is not None:
+        chain.append(type(current))
+        current = current.__cause__
+    if any(kind.__module__.split(".")[0] == "psycopg" for kind in chain):
+        return "adatbázishiba (" + " <- ".join(kind.__name__ for kind in chain) + ")"
+    return f"{type(error).__name__}: {error}"
+
+
 class PostgresCursor:
     """A sqlite3.Cursor itt használt része psycopg-kurzorral."""
 
