@@ -17,9 +17,10 @@ import streamlit as st
 from fetch_gaps import MODES, prefilter, research
 from gaps_db import (
     DB_FILE, GAPS_QUERY, MAX_QUERY_LENGTH, STATUSES, backup, clean_query, connect, daily_search_limit,
-    database_url, normalize_email, search_allowed, searches_used, store_status, use_search_quota, utc_iso,
+    database_url, normalize_email, safe_error, search_allowed, searches_used, store_status,
+    use_search_quota, utc_iso,
 )
-from parse_gaps import clean
+from parse_gaps import INPUT_DIR, clean
 
 BUSINESS_COLUMNS = ["celcsoport", "kezdotoke", "otlet", "tanulsag", "alap"]
 SUMMARY_TYPE = "összefoglalt probléma"
@@ -41,8 +42,8 @@ WHERE r.status = 'ok' GROUP BY r.id ORDER BY r.started_at DESC, r.id DESC
 
 
 def log_error(action: str, error: Exception) -> None:
-    """A részletek csak a szerver naplójába kerülnek, mert az adatbázis címe is köztük lehet."""
-    print(f"{action}: {error}", file=sys.stderr)
+    """A részletek csak a szerver naplójába kerülnek, az adatbázis címe és a jelszó oda sem."""
+    print(f"{action}: {safe_error(error)}", file=sys.stderr)
 
 
 def load_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -77,8 +78,15 @@ def load_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
 
 
 def refresh_data() -> None:
-    """Az új helyi kutatási fájlok betöltése; AI-hívás nincs benne."""
+    """Az új helyi kutatási fájlok betöltése; AI-hívás nincs benne.
+
+    Kutatási mappa nélkül (pl. Streamlit Cloudon) nincs mit betölteni. Ott a kattintás utáni
+    újrafutás a frissítés, mert a load_data() cache nélkül olvas az adatbázisból.
+    """
     if not can_write():
+        return
+    if database_url() and not INPUT_DIR.is_dir():
+        st.session_state["refresh_result"] = (True, "")
         return
     script = DB_FILE.with_name("parse_gaps.py")
     try:
@@ -89,6 +97,10 @@ def refresh_data() -> None:
         success, output = result.returncode == 0, f"{result.stdout}\n{result.stderr}".strip()
     except (OSError, subprocess.TimeoutExpired) as error:
         success, output = False, str(error)
+    if not success:
+        # A parse_gaps.py az utolsó sorba írja a hibát, kapcsolati adatok nélkül.
+        reason = output.splitlines()[-1] if output else "nincs hibaüzenet"
+        print(f"A frissítés nem sikerült: {reason}", file=sys.stderr)
     st.session_state["refresh_result"] = (success, output)
 
 
@@ -262,10 +274,14 @@ def show_refresh(writable: bool) -> None:
     # A callback az oldal újrafutása előtt lefut, így az már az új adatokat olvassa.
     st.button("Adatok frissítése", icon=":material/refresh:", width="stretch", on_click=refresh_data,
               disabled=not writable,
-              help="A helyi mappa új kutatási fájljait tölti be. Nem indít kutatást és AI-pontozást. "
+              help="Újraolvassa az adatbázist, és betölti a helyi mappa új kutatási fájljait, ha van ilyen. "
+                   "Nem indít kutatást és AI-pontozást. "
                    "Jogosult Google-fiókkal használható.")
     if result := st.session_state.pop("refresh_result", None):
         success, output = result
+        if success and not output:
+            st.info("Az adatok újraolvasva az adatbázisból. Itt nincs betölthető helyi kutatási fájl.")
+            return
         if success:
             st.success("Az adatok frissültek.")
         else:

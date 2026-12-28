@@ -16,7 +16,7 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlparse
 
-from gaps_db import DB_FILE, backup, connect, store_failure, store_full_texts, store_run, utc_iso
+from gaps_db import DB_FILE, backup, connect, safe_error, store_failure, store_full_texts, store_run, utc_iso
 
 INPUT_DIR = Path.home() / "Documents" / "Last30Days"
 # A skill minden kutatáskor felülírja, ezért a következő kutatás előtt kell betölteni.
@@ -237,7 +237,7 @@ def main(args):
             save(rows, OUTPUT_FILE)
             print(f"A legfrissebb futás CSV-ben: {OUTPUT_FILE}")
     except (OSError, ValueError, sqlite3.Error) as error:
-        print(f"Hiba: {error}", file=sys.stderr)
+        print(f"Hiba: {safe_error(error)}", file=sys.stderr)
         return 1
     return 0
 
