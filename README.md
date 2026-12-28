@@ -12,7 +12,8 @@ Finds real user pain points and potential business opportunities in recent onlin
 
 - **Python 3.12+**: required by the skill; `parse_gaps.py` uses only the standard library
 - **[Claude Code](https://claude.com/claude-code)** with the `last30days` skill
-- **Claude API** for scoring (`score_gaps.py`)
+- **Gemini** (default), OpenRouter, Groq or Claude API for scoring (`score_gaps.py`)
+- **PostgreSQL** (e.g. Neon) instead of SQLite, if `DATABASE_URL` is set
 - **Markdown** input, **SQLite** history and **CSV** output
 
 ## Quick start
@@ -42,12 +43,21 @@ python3 parse_gaps.py path/to/file.md
 
 The Markdown files hold only short excerpts. After each load, `parse_gaps.py` therefore also copies the longer post text from the skill's `~/.config/last30days/last-report.json` into `gaps.full_text`. The skill overwrites that report on every research run, so run `parse_gaps.py` before starting the next one. This text can still be cut off (Reddit posts at about 500 characters) and can include comments.
 
-To categorize findings that have not been scored yet (needs `pip install -r requirements.txt` and Claude API access, which is billed):
+To categorize findings that have not been scored yet, copy `.env.example` to `.env` and set the key and model name of one provider (`gemini`, `openrouter` or `groq`; `AI_PROVIDER` selects it, `gemini` is the default). API use can be billed.
 
 ```bash
-ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+pip install -r requirements.txt
 python3 score_gaps.py --dry-run     # show what would be sent
 python3 score_gaps.py --limit 10    # score up to 10 findings
+```
+
+`--provider claude` still works, with `ant auth login` or `ANTHROPIC_API_KEY`. The `--max-usd` limit applies only to Claude.
+
+To use PostgreSQL instead of the local `gaps.db`, set `DATABASE_URL=postgresql://…` in `.env`. All scripts and the dashboard then use it. To copy the existing local data (safe to repeat, `gaps.db` is only read):
+
+```bash
+python3 migrate_sqlite_to_pg.py --dry-run
+python3 migrate_sqlite_to_pg.py
 ```
 
 To search live discussions directly, without an API key or AI cost:
@@ -98,9 +108,10 @@ Some sources need an API key; the skill stores keys outside this repository, in 
 | File | Description |
 |---|---|
 | `parse_gaps.py` | Parses research files, saves them to `gaps.db`, and reports missing, empty or unreadable input with clear error messages. |
-| `gaps_db.py` | Database schema, daily backup and deduplicated saving. |
+| `gaps_db.py` | Database schema for SQLite and PostgreSQL, daily SQLite backup, deduplicated saving and the daily search quota. |
 | `fetch_gaps.py` | Live search in Hacker News and Reddit without a key or AI, saved to `gaps.db` as a new run. |
-| `score_gaps.py` | Assigns industry, opportunity type and a 1–5 pain score with Claude, and saves them to `gaps.db`. |
+| `score_gaps.py` | Assigns industry, opportunity type and a 1–5 pain score with the chosen AI provider, and saves them to the database. |
+| `migrate_sqlite_to_pg.py` | Repeatable copy of `gaps.db` to the PostgreSQL database in `DATABASE_URL`. |
 | `app.py` | Streamlit dashboard for `gaps.db`: key figures, live research, charts, finding cards and CSV download. |
 | `weekly_report.py` | Weekly Markdown summary from `gaps.db`, with optional Telegram delivery. |
 | `import_csv.py` | Repeatable import of `market_gaps.csv` and `uzleti_elemzes.csv`. |

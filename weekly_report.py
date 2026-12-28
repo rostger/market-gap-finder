@@ -21,7 +21,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from gaps_db import DB_FILE, GAPS_QUERY, connect
+from gaps_db import DB_FILE, GAPS_QUERY, connect, database_url
 
 REPORT_FILE = Path(__file__).resolve().parent / "reports" / "latest_report.md"
 DAYS = 7
@@ -221,8 +221,8 @@ def main():
             print(f"Hiba: {error}", file=sys.stderr)
             exit_code = 1
     try:
-        # Ellenőrzés nélkül a connect() üres adatbázist hozna létre.
-        if not DB_FILE.exists():
+        # Ellenőrzés nélkül a connect() üres helyi adatbázist hozna létre. Postgreshez nem kell fájl.
+        if not database_url() and not DB_FILE.exists():
             raise FileNotFoundError("nincs gaps.db, futtasd előbb: python3 parse_gaps.py")
         with closing(connect()) as conn:
             data = collect(conn, datetime.now(timezone.utc))

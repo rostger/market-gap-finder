@@ -20,3 +20,8 @@ backups/
 
 # Generált jelentések
 reports/
+
+# Streamlit: titkok és a .venv-be mutató skill-linkek
+.streamlit/secrets.toml
+.agents/skills/developing-with-streamlit
+.claude/skills/developing-with-streamlit

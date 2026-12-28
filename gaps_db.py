@@ -1,11 +1,23 @@
-"""A gaps.db SQLite adatbázis: séma, megnyitás, napi mentés és deduplikált betöltés."""
+"""Az adatbázis: séma, megnyitás, napi mentés és deduplikált betöltés.
 
+Ha a DATABASE_URL postgres:// vagy postgresql:// címmel kezdődik, PostgreSQL-t használ,
+különben a helyi gaps.db SQLite-fájlt. A hívó mindkét esetben ugyanazt kapja: `?` és `:név`
+helyőrzők, tuple sorok, tranzakciót kezelő `with conn:` és sqlite3.Error kivételek.
+"""
+
+import os
+import re
 import sqlite3
-from contextlib import closing
+import sys
+import warnings
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 DB_FILE = Path(__file__).resolve().parent / "gaps.db"
+ENV_FILE = DB_FILE.with_name(".env")
+POSTGRES_PREFIXES = ("postgres://", "postgresql://")
+DAILY_SEARCH_LIMIT = 5  # keresés felhasználónként és UTC-naponként
 STATUSES = ["új", "vizsgálom", "elvetve"]  # a gaps.statusz megengedett értékei
 
 SCHEMA = """
@@ -61,6 +73,17 @@ CREATE TABLE IF NOT EXISTS analyses (
 );
 
 CREATE INDEX IF NOT EXISTS idx_analyses_gap ON analyses (gap_id, created_at);
+
+-- A bejelentkezett felhasználók keresései, a napi kvótához.
+CREATE TABLE IF NOT EXISTS search_usage (
+    id         INTEGER PRIMARY KEY,
+    user_email TEXT NOT NULL,             -- kisbetűsítve
+    query_text TEXT NOT NULL,
+    query_date TEXT NOT NULL,             -- ÉÉÉÉ-HH-NN, UTC
+    created_at TEXT NOT NULL              -- ISO 8601, UTC
+);
+
+CREATE INDEX IF NOT EXISTS idx_search_usage_day ON search_usage (user_email, query_date);
 """
 
 # Régebbi adatbázisból hiányozható oszlopok; a meglévő sorokhoz nem nyúl.
@@ -117,8 +140,183 @@ def utc_iso(timestamp=None):
     return moment.isoformat(timespec="seconds")
 
 
-def connect(path=DB_FILE):
-    """Megnyitja az adatbázist, és létrehozza a hiányzó táblákat és oszlopokat."""
+def load_env():
+    """A .env betöltése; a már beállított környezeti változó az erősebb."""
+    if ENV_FILE.exists():
+        from dotenv import load_dotenv  # .env nélkül a csomag sem kell
+
+        load_dotenv(ENV_FILE)
+
+
+# Importáláskor, hogy minden script és a dashboard ugyanazt az adatbázist használja.
+load_env()
+
+
+def database_url():
+    """A Postgres címe, vagy None, ha a helyi SQLite az aktív.
+
+    A Streamlit a secrets.toml felső szintű értékeit környezeti változóként is beállítja.
+    """
+    url = os.environ.get("DATABASE_URL", "").strip()
+    if url.startswith(POSTGRES_PREFIXES):
+        return url
+    if url:  # az értéket nem írjuk ki, mert jelszó lehet benne
+        print("Figyelem: a DATABASE_URL nem postgres:// vagy postgresql:// címmel kezdődik, "
+              "ezért a helyi gaps.db az aktív.", file=sys.stderr)
+    return None
+
+
+# Szövegkonstans, megjegyzés és típuskonverzió változatlan marad, a többi helyőrző átíródik.
+PLACEHOLDER = re.compile(r"'(?:[^']|'')*'|--[^\n]*|::|\?|:([a-z_]\w*)|%", re.I)
+
+
+def to_postgres_sql(sql):
+    """SQLite-helyőrzők átírása: `?` -> `%s`, `:név` -> `%(név)s`."""
+    def replace(match):
+        if match.group(1):
+            return f"%({match.group(1)})s"
+        return "%s" if match.group() == "?" else match.group().replace("%", "%%")
+
+    return PLACEHOLDER.sub(replace, sql)
+
+
+@contextmanager
+def postgres_errors():
+    """A psycopg hibái sqlite3-hibaként, hogy a hívóknak ne kelljen kétfélét kezelni."""
+    import psycopg
+
+    try:
+        yield
+    except psycopg.IntegrityError as error:
+        raise sqlite3.IntegrityError(str(error).strip()) from error
+    except psycopg.OperationalError as error:
+        raise sqlite3.OperationalError(str(error).strip()) from error
+    except psycopg.Error as error:
+        raise sqlite3.DatabaseError(str(error).strip()) from error
+
+
+class PostgresCursor:
+    """A sqlite3.Cursor itt használt része psycopg-kurzorral."""
+
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def execute(self, sql, params=None):
+        with postgres_errors():
+            # Paraméter nélkül a psycopg a % jelet sem értelmezi, ezért nincs mit átírni.
+            self._cursor.execute(sql if params is None else to_postgres_sql(sql), params)
+        return self
+
+    def fetchone(self):
+        with postgres_errors():
+            return self._cursor.fetchone()
+
+    def fetchall(self):
+        with postgres_errors():
+            return self._cursor.fetchall()
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+    @property
+    def description(self):
+        return self._cursor.description
+
+    @property
+    def rowcount(self):
+        return self._cursor.rowcount
+
+    def close(self):
+        self._cursor.close()
+
+
+class PostgresConnection:
+    """A sqlite3.Connection itt használt része.
+
+    Tranzakció csak a `with conn:` blokkban van nyitva, így lassú AI-hívás közben sem marad
+    függőben. A psycopg saját `with` blokkja a kapcsolatot is lezárná, ezért kell ez az osztály.
+    """
+
+    def __init__(self, url):
+        try:
+            import psycopg
+        except ImportError as error:
+            raise sqlite3.OperationalError(
+                "a Postgreshez hiányzik a psycopg csomag: pip install -r requirements.txt") from error
+        # A pandas az SQLAlchemy nélküli kapcsolatra figyelmeztet, de a lekérdezés működik.
+        warnings.filterwarnings("ignore", message="pandas only supports SQLAlchemy", category=UserWarning)
+        with postgres_errors():
+            # Előkészített utasítások nélkül a Neon kapcsolatmegosztójával (-pooler) is működik.
+            self._conn = psycopg.connect(url, autocommit=True, prepare_threshold=None, connect_timeout=15)
+        self._transactions = []
+
+    def cursor(self):
+        with postgres_errors():
+            return PostgresCursor(self._conn.cursor())
+
+    def execute(self, sql, params=None):
+        return self.cursor().execute(sql, params)
+
+    def __enter__(self):
+        transaction = self._conn.transaction()
+        with postgres_errors():
+            transaction.__enter__()
+        self._transactions.append(transaction)
+        return self
+
+    def __exit__(self, *error):
+        with postgres_errors():
+            return self._transactions.pop().__exit__(*error)
+
+    def commit(self):
+        with postgres_errors():
+            self._conn.commit()
+
+    def rollback(self):
+        with postgres_errors():
+            self._conn.rollback()
+
+    def close(self):
+        self._conn.close()
+
+
+_initialized_urls = set()  # a sémát folyamatonként elég egyszer ellenőrizni
+
+
+def init_postgres(conn):
+    """A hiányzó táblák és oszlopok létrehozása; ismételhető, meglévő adathoz nem nyúl."""
+    schema = SCHEMA.replace("INTEGER PRIMARY KEY", "INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY")
+    columns = "".join(
+        f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {definition};\n"
+        for table, column, definition in NEW_COLUMNS
+    )
+    with conn:
+        # Két egyszerre induló folyamat ne ütközzön a táblák létrehozásakor.
+        conn.execute("SELECT pg_advisory_xact_lock(20261228)")
+        conn.execute(schema + columns)
+
+
+def connect(target=None):
+    """Megnyitja az adatbázist, és létrehozza a hiányzó táblákat és oszlopokat.
+
+    Paraméter nélkül a DATABASE_URL dönt. A `target` lehet Postgres-cím vagy SQLite-fájl is.
+    """
+    target = target or database_url() or DB_FILE
+    if not str(target).startswith(POSTGRES_PREFIXES):
+        return connect_sqlite(target)
+    conn = PostgresConnection(target)
+    if target not in _initialized_urls:
+        try:
+            init_postgres(conn)
+        except sqlite3.Error:
+            conn.close()
+            raise
+        _initialized_urls.add(target)
+    return conn
+
+
+def connect_sqlite(path):
+    """A helyi SQLite-fájl megnyitása."""
     conn = sqlite3.connect(path)
     try:
         conn.execute("PRAGMA foreign_keys = ON")
@@ -134,7 +332,12 @@ def connect(path=DB_FILE):
 
 
 def backup(path=DB_FILE):
-    """Naponta egy mentés a backups/ mappába, az aznapi első módosítás előtti állapotról."""
+    """Naponta egy mentés a backups/ mappába, az aznapi első módosítás előtti állapotról.
+
+    Postgresnél nem csinál semmit, ott a szolgáltató mentése számít.
+    """
+    if database_url():
+        return
     target = path.parent / "backups" / f"{path.stem}-{datetime.now():%Y-%m-%d}.db"
     if not path.exists() or target.exists():
         return
@@ -167,8 +370,8 @@ def store_run(conn, topic, source_file, started_at, rows, error=None):
             conn.execute(
                 """INSERT INTO sightings (run_id, gap_id, score, comments) VALUES (?, ?, ?, ?)
                    ON CONFLICT (run_id, gap_id) DO UPDATE SET
-                       score = COALESCE(excluded.score, score),
-                       comments = COALESCE(excluded.comments, comments)""",
+                       score = COALESCE(excluded.score, sightings.score),
+                       comments = COALESCE(excluded.comments, sightings.comments)""",
                 (run_id, gap_id, row.get("score"), row.get("comments")),
             )
         return run_id, conn.execute("SELECT COUNT(*) FROM gaps").fetchone()[0] - before
@@ -206,3 +409,24 @@ def store_failure(conn, topic, source_file, started_at, error):
                WHERE runs.status != 'ok'""",
             (topic, source_file, started_at, error),
         )
+
+
+def use_search_quota(conn, user_email, query_text, daily_limit=DAILY_SEARCH_LIMIT):
+    """Naplózza a keresést, ha a felhasználó napi kerete engedi.
+
+    True: a keresés indulhat, és már bele is számít a keretbe. False: a keret elfogyott,
+    ilyenkor nem készül bejegyzés. A nap UTC szerint vált.
+    """
+    email, now = user_email.strip().lower(), utc_iso()
+    if not email:
+        raise ValueError("a kvótához e-mail-cím kell")
+    with conn:
+        if isinstance(conn, PostgresConnection):
+            # Két egyidejű kérés se léphesse túl a keretet; SQLite-ban egyszerre csak egy író lehet.
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (email,))
+        return conn.execute(
+            """INSERT INTO search_usage (user_email, query_text, query_date, created_at)
+               SELECT ?, ?, ?, ?
+               WHERE (SELECT COUNT(*) FROM search_usage WHERE user_email = ? AND query_date = ?) < ?""",
+            (email, query_text, now[:10], now, email, now[:10], daily_limit),
+        ).rowcount == 1
