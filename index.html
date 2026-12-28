@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Market Gap Finder</title>
+<meta name="description" content="Market Gap Finder collects public online discussions and helps you spot unmet needs and business opportunities in them.">
+<link rel="canonical" href="https://rostger.github.io/market-gap-finder/">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🔎</text></svg>">
+<style>
+  :root { color-scheme: light dark; --text: #1f2933; --muted: #52606d; --bg: #fff; --line: #d9dfe5;
+          --link: #1a5fb4; --button: #1a5fb4; --on-button: #fff; }
+  @media (prefers-color-scheme: dark) {
+    :root { --text: #e4e7eb; --muted: #9aa5b1; --bg: #14181d; --line: #313943;
+            --link: #8ab4f8; --button: #8ab4f8; --on-button: #14181d; }
+  }
+  body { max-width: 44rem; margin: 0 auto; padding: 2.5rem 1.25rem 3rem;
+         font: 1rem/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         color: var(--text); background: var(--bg); }
+  h1 { font-size: 2.25rem; line-height: 1.15; letter-spacing: -.02em; margin: 0 0 .75rem; }
+  h2 { font-size: 1.2rem; margin: 2.25rem 0 .5rem; }
+  .lead { font-size: 1.2rem; line-height: 1.5; margin: 0 0 1.5rem; text-wrap: pretty; }
+  li { margin-bottom: .5rem; }
+  a { color: var(--link); }
+  a:focus-visible { outline: 3px solid var(--link); outline-offset: 3px; }
+  .button { display: inline-block; padding: .65rem 1.2rem; border-radius: .4rem; font-weight: 600;
+            text-decoration: none; background: var(--button); color: var(--on-button); }
+  .button:hover { text-decoration: underline; }
+  .note { color: var(--muted); font-size: .95rem; margin-top: .75rem; }
+  footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--line); color: var(--muted); }
+  footer a { margin-right: 1.25rem; }
+</style>
+</head>
+<body>
+<main>
+<h1>Market Gap Finder</h1>
+<p class="lead">Market Gap Finder collects public online discussions and helps you spot the problems people
+describe in them, so you can find unmet needs and business opportunities.</p>
+<p><a class="button" href="https://market-gap-finder.streamlit.app/">Open the dashboard</a></p>
+<p class="note">You can browse it without signing in. The dashboard is in Hungarian.</p>
+
+<h2>What the app does</h2>
+<ul>
+  <li><strong>Collects.</strong> It searches Hacker News and Reddit for public posts on a topic, such as
+    “invoice automation”.</li>
+  <li><strong>Sorts.</strong> It uses AI to group the posts by industry and type of opportunity, and to estimate
+    how serious each problem is.</li>
+  <li><strong>Shows.</strong> You can filter the findings, open the original posts and see which ideas are
+    being looked into.</li>
+</ul>
+
+<h2>Why it offers Google sign-in</h2>
+<p>Signing in is needed only to start a search, change the status of a finding or refresh the data. These actions
+are currently limited to approved accounts.</p>
+<p>The app asks Google only for your basic profile: your name, email address and profile picture. It uses your email
+address to check whether you may search and to apply the daily search limit. It has no access to your Gmail, Drive or
+contacts. The <a href="privacy.html">Privacy Policy</a> has the details.</p>
+</main>
+<footer>
+<a href="privacy.html">Privacy Policy</a>
+<a href="https://github.com/rostger/market-gap-finder">Source code</a>
+<a href="mailto:gergorostas38@gmail.com">Contact</a>
+</footer>
+</body>
+</html>
