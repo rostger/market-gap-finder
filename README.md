@@ -12,7 +12,7 @@ Finds real user pain points and potential business opportunities in recent onlin
 
 - **Python 3.12+**: required by the skill; `parse_gaps.py` uses only the standard library
 - **[Claude Code](https://claude.com/claude-code)** with the `last30days` skill
-- **Claude API** for scoring (`score_gaps.py`)
+- **Claude API** or a local **Ollama** model for scoring (`score_gaps.py`)
 - **Markdown** input, **SQLite** history and **CSV** output
 
 ## Quick start
@@ -49,6 +49,18 @@ ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.co
 python3 score_gaps.py --dry-run     # show what would be sent
 python3 score_gaps.py --limit 10    # score up to 10 findings
 ```
+
+To score for free with a local [Ollama](https://ollama.com) model instead, without an API key:
+
+```bash
+ollama pull qwen2.5:3b
+python3 score_gaps.py --provider ollama --ollama-model qwen2.5:3b --limit 10
+```
+
+- `SCORER_PROVIDER` and `OLLAMA_MODEL` can replace the first two options; `--ollama-url` sets another address (default `http://localhost:11434`).
+- The prompt and the quote checks are the same as with Claude. An invalid answer is retried once, then the finding is skipped.
+- Small models are much less accurate: on 12 test findings, `qwen2.5:3b` chose the same opportunity type as Claude for 5. Try a larger model if your computer can run it.
+- A finding scored by one provider is not scored again by the other. To redo the local scores: `sqlite3 gaps.db "DELETE FROM analyses WHERE keszitette LIKE 'ollama:%'"`
 
 To search live discussions directly, without an API key or AI cost:
 
@@ -100,7 +112,7 @@ Some sources need an API key; the skill stores keys outside this repository, in 
 | `parse_gaps.py` | Parses research files, saves them to `gaps.db`, and reports missing, empty or unreadable input with clear error messages. |
 | `gaps_db.py` | Database schema, daily backup and deduplicated saving. |
 | `fetch_gaps.py` | Live search in Hacker News and Reddit without a key or AI, saved to `gaps.db` as a new run. |
-| `score_gaps.py` | Assigns industry, opportunity type and a 1–5 pain score with Claude, and saves them to `gaps.db`. |
+| `score_gaps.py` | Assigns industry, opportunity type and a 1–5 pain score with Claude or a local Ollama model, and saves them to `gaps.db`. |
 | `app.py` | Streamlit dashboard for `gaps.db`: key figures, live research, charts, finding cards and CSV download. |
 | `weekly_report.py` | Weekly Markdown summary from `gaps.db`, with optional Telegram delivery. |
 | `import_csv.py` | Repeatable import of `market_gaps.csv` and `uzleti_elemzes.csv`. |
