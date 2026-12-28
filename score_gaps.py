@@ -7,7 +7,8 @@ python3 score_gaps.py --id 33 41            # csak a megadott gaps.id sorok
 python3 score_gaps.py --provider groq       # az AI_PROVIDER felülírása egy futásra
 
 Szolgáltatók: gemini (alap), openrouter, groq, claude. A kulcs és a modellnév környezeti
-változóból vagy a .env fájlból jön, a minta a .env.example.
+változóból vagy a .env fájlból jön, a minta a .env.example. Ha a fő Gemini-modell túlterhelt
+vagy elfogyott a kvótája, a GEMINI_FALLBACK_MODELS modelljei következnek, a megadott sorrendben.
 """
 
 import argparse
@@ -144,6 +145,10 @@ class ScorerError(Exception):
     """A modell nem használható, a futás leáll."""
 
 
+class ModelUnavailable(ScorerError):
+    """A modell az újrapróbálások után is túlterhelt vagy korlátozott; másik modell még jó lehet."""
+
+
 class RowSkipped(Exception):
     """Ehhez a találathoz nincs használható válasz, a futás folytatódik."""
 
@@ -224,7 +229,7 @@ def post_json(provider, url, headers, body):
         requested = retry_after(response)
         if attempt == MAX_ATTEMPTS or requested > MAX_WAIT:
             reason = "elérted a korlátot, próbáld később" if response.status_code == 429 else "átmeneti hiba"
-            raise ScorerError(f"{provider} API ({response.status_code}), {reason}: {error_message(response)}")
+            raise ModelUnavailable(f"{provider} API ({response.status_code}), {reason}: {error_message(response)}")
         wait = max(requested, 2 ** attempt + random.random())
         print(f"  {provider} API ({response.status_code}), újrapróbálom {wait:.0f} másodperc múlva.",
               file=sys.stderr)
@@ -234,7 +239,8 @@ def post_json(provider, url, headers, body):
         raise RowSkipped(f"a(z) {provider} ezt a találatot nem tudta feldolgozni: {error_message(response)}")
     if response.status_code == 404:
         raise ScorerError(f"{provider} API (404): {error_message(response)}. "
-                          f"Ellenőrizd ezt: {provider.upper()}_MODEL")
+                          f"Ellenőrizd ezt: {provider.upper()}_MODEL"
+                          + (" és GEMINI_FALLBACK_MODELS" if provider == "gemini" else ""))
     if response.status_code in (401, 403):
         raise ScorerError(f"{provider} API ({response.status_code}): {error_message(response)}. "
                           f"Ellenőrizd ezt: {provider.upper()}_API_KEY")
@@ -319,6 +325,28 @@ def json_classifier(chat, author):
     return classify
 
 
+def with_fallback(classifiers):
+    """Pontozófüggvény több modellhez; a `classifiers` (modellnév, pontozófüggvény) párok listája.
+
+    Az elérhetetlen modellhez ebben a futásban már nem tér vissza, különben minden
+    találatnál újra végigvárná az újrapróbálásokat. A következő futás megint az elsővel indul.
+    """
+    remaining = list(classifiers)
+
+    def classify(content):
+        while True:
+            model, classify_with_model = remaining[0]
+            try:
+                return classify_with_model(content)
+            except ModelUnavailable as error:
+                if len(remaining) == 1:
+                    raise
+                remaining.pop(0)
+                print(f"  {error}\n  Modellváltás: {model} -> {remaining[0][0]}", file=sys.stderr)
+
+    return classify
+
+
 def describe(error):
     """Az első validálási hiba röviden."""
     first = error.errors()[0]
@@ -376,7 +404,7 @@ def score_all(conn, classify, gaps, max_usd=None):
         quote, score, note = check(analysis, text)
         store(conn, gap["id"], analysis, quote, score, basis, author, content)
         saved += 1
-        print(f"  {analysis.iparag} | {analysis.lehetoseg} | fájdalom: {score or '–'} | {basis}"
+        print(f"  {analysis.iparag} | {analysis.lehetoseg} | fájdalom: {score or '–'} | {basis} | {author}"
               + (f" | {note}" if note else ""))
     print(f"{saved}/{len(gaps)} találat pontozva, "
           + ("a költséget a szolgáltató oldalán látod" if max_usd is None else f"becsült költség: ${spent:.3f}"))
@@ -392,8 +420,13 @@ def make_classifier(provider):
     if missing := [name for name, value in zip(names, (key, model)) if not value]:
         raise ScorerError(f"a(z) {provider} szolgáltatóhoz hiányzik: {', '.join(missing)}. "
                           "Állítsd be a .env fájlban (minta: .env.example)")
-    chat = gemini_chat(key, model) if provider == "gemini" else openai_chat(provider, key, model)
-    return json_classifier(chat, f"{provider}:{model} / {PROMPT_VERSION}")
+    if provider != "gemini":
+        return json_classifier(openai_chat(provider, key, model), f"{provider}:{model} / {PROMPT_VERSION}")
+    fallbacks = [name.strip() for name in os.environ.get("GEMINI_FALLBACK_MODELS", "").split(",")]
+    models = dict.fromkeys(name for name in [model, *fallbacks] if name)  # ismétlődés nélkül, sorrendben
+    return with_fallback([
+        (name, json_classifier(gemini_chat(key, name), f"gemini:{name} / {PROMPT_VERSION}")) for name in models
+    ])
 
 
 def main():

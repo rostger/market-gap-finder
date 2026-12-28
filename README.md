@@ -53,6 +53,8 @@ python3 score_gaps.py --limit 10    # score up to 10 findings
 
 `--provider claude` still works, with `ant auth login` or `ANTHROPIC_API_KEY`. The `--max-usd` limit applies only to Claude.
 
+`GEMINI_FALLBACK_MODELS` (optional, comma-separated) lists the models to try when `GEMINI_MODEL` stays overloaded (503) or rate-limited (429) after the retries. The log and the database show which model scored each finding.
+
 To use PostgreSQL instead of the local `gaps.db`, set `DATABASE_URL=postgresql://…` in `.env`. All scripts and the dashboard then use it. To copy the existing local data (safe to repeat, `gaps.db` is only read):
 
 ```bash
@@ -102,6 +104,15 @@ python3 import_csv.py
 The first change each day saves a copy of the database in `backups/`. Neither the database nor the backups are tracked in git.
 
 Some sources need an API key; the skill stores keys outside this repository, in `~/.config/last30days/.env`.
+
+### Daily run on GitHub Actions
+
+`.github/workflows/daily-research.yml` runs `fetch_gaps.py` and `score_gaps.py` every day at 05:00 UTC, or on demand from the Actions tab, and writes to the PostgreSQL database. Set these under Settings → Secrets and variables → Actions:
+
+- **Secrets:** `DATABASE_URL`, `GEMINI_API_KEY` (or `OPENROUTER_API_KEY` / `GROQ_API_KEY`)
+- **Variables:** `GEMINI_MODEL`, and optionally `GEMINI_FALLBACK_MODELS`, `AI_PROVIDER`, `RESEARCH_QUERY` (default `invoice automation`), `OPENROUTER_MODEL`, `GROQ_MODEL`. Except for `RESEARCH_QUERY`, these also work as secrets, but GitHub then hides their values in the log.
+
+With `CI=true`, the scripts stop with an error if `DATABASE_URL` is missing, instead of writing to a temporary SQLite file.
 
 ## Files
 

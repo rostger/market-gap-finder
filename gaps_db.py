@@ -301,7 +301,12 @@ def connect(target=None):
 
     Paraméter nélkül a DATABASE_URL dönt. A `target` lehet Postgres-cím vagy SQLite-fájl is.
     """
-    target = target or database_url() or DB_FILE
+    target = target or database_url()
+    if not target and os.environ.get("CI", "").lower() in ("true", "1"):
+        # Az automata futás gépe eldobható, a helyi fájlba írt eredmény észrevétlenül elveszne.
+        raise sqlite3.OperationalError("CI-futtatásnál kötelező a DATABASE_URL (postgresql://…), "
+                                       "a helyi gaps.db itt nem használható")
+    target = target or DB_FILE
     if not str(target).startswith(POSTGRES_PREFIXES):
         return connect_sqlite(target)
     conn = PostgresConnection(target)
